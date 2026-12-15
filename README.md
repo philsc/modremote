@@ -28,7 +28,13 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
 - You choose the PIN in a browser on the gaming PC itself. Setup is refused
   from any other device.
 - Each phone logs in once and stays logged in.
-- After 5 wrong PINs, logins are refused for a minute.
+- After 5 wrong PINs, logins are refused for a minute. Each time that
+  happens again the wait doubles, up to a day, until the right PIN is
+  entered.
+- The page only answers when opened by the PC's IP address, or as
+  `localhost` on the PC. Names like `my-pc.local` are refused, so that
+  other web pages can't reach the server through a name of their own (DNS
+  rebinding).
 - `modremote --reset-pin` forgets the PIN and logs out every device.
 
 Don't forward the port to the internet: the page uses plain HTTP.
@@ -48,7 +54,7 @@ Don't forward the port to the internet: the page uses plain HTTP.
 3. The script:
    - copies the program to `%LOCALAPPDATA%\modremote`
    - starts it at every logon (with no window)
-   - allows the port through the firewall on **private** networks (it asks
+   - lets the program through the firewall on **private** networks (it asks
      for administrator rights for this)
    - starts the program now
 4. A browser opens on the PC so you can choose a PIN. The page then shows the
@@ -67,7 +73,9 @@ systemctl --user enable --now modremote
 ```
 
 1. Open `http://localhost:8787` on the PC to choose a PIN. `journalctl --user
-   -u modremote` shows the address to open on your phone.
+   -u modremote` shows the address to open on your phone. If it doesn't,
+   the network wasn't up yet when the service started; `systemctl --user
+   restart modremote` fixes that.
 2. If a firewall is on, open TCP port 8787 to your LAN. For example:
    `sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp`.
 3. The game is found in Steam's libraries, including Flatpak Steam. If it
@@ -89,8 +97,9 @@ systemctl --user enable --now modremote
 --reset-pin          forget the PIN and log out every device, then exit
 ```
 
-The Windows build has no console, so `--help` prints nothing there. These
-options are listed here instead.
+The Windows build has no console, so `--help` and mistakes in the options
+go to `%APPDATA%\modremote\server.log` instead. The options are listed here
+too.
 
 ## Build
 

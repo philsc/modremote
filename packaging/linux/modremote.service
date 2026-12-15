@@ -6,7 +6,6 @@
 # Add --game-dir <folder> to ExecStart if Steam's libraries don't have it.
 [Unit]
 Description=Mod Remote: manage game mods from a phone's browser
-After=network-online.target
 
 [Service]
 ExecStart=%h/.local/bin/modremote --listen 0.0.0.0:8787 --no-browser
