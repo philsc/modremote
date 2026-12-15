@@ -1,0 +1,27 @@
+common --enable_platform_specific_config
+
+build:linux --spawn_strategy=linux-sandbox
+build --sandbox_fake_hostname=true
+build --sandbox_fake_username=true
+build --nosandbox_default_allow_network
+build --incompatible_strict_action_env=true
+
+# The llvm toolchain links with --unwindlib=none, which clang ignores when
+# rustc passes -nodefaultlibs, and warns about on every link.
+build --linkopt=-Wno-unused-command-line-argument
+build --host_linkopt=-Wno-unused-command-line-argument
+
+test --test_output=errors
+build --verbose_failures
+
+# The server for Windows, cross-compiled from Linux:
+#   bazel build -c opt --config=windows //app/server
+build:windows --platforms=//tools/platforms:windows_x86_64
+
+# Lint with clippy: bazel build --config=lint //...
+build:lint --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:lint --output_groups=+clippy_checks
+build:lint --@rules_rust//rust/settings:clippy_flags=-Dwarnings
+
+# User-specific settings
+try-import %workspace%/.bazelrc.user
