@@ -1,0 +1,39 @@
+load("@bazel_lib//lib:copy_file.bzl", "copy_file")
+
+# What to copy to each PC, with the binary under its installed name:
+#   bazel build -c opt //packaging:linux
+#   bazel build -c opt --config=windows //packaging:windows
+copy_file(
+    name = "linux_exe",
+    src = "//app/server",
+    out = "linux/modremote",
+    is_executable = True,
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "linux",
+    srcs = [
+        "linux/modremote.service",
+        ":linux_exe",
+    ],
+    tags = ["manual"],
+)
+
+copy_file(
+    name = "windows_exe",
+    src = "//app/server",
+    out = "windows/modremote.exe",
+    is_executable = True,
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "windows",
+    srcs = [
+        "windows/install.ps1",
+        "windows/uninstall.ps1",
+        ":windows_exe",
+    ],
+    tags = ["manual"],
+)

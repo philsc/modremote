@@ -1,0 +1,16 @@
+# A systemd user service. Install with:
+#   install -Dm755 modremote ~/.local/bin/modremote
+#   install -Dm644 modremote.service ~/.config/systemd/user/modremote.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now modremote
+# Add --game-dir <folder> to ExecStart if Steam's libraries don't have it.
+[Unit]
+Description=Mod Remote: manage game mods from a phone's browser
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/modremote --listen 0.0.0.0:8787 --no-browser
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
