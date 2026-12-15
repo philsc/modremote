@@ -50,7 +50,7 @@ struct Args {
     /// The address and port to serve the page on.
     #[arg(long, default_value = "0.0.0.0:8787")]
     listen: SocketAddr,
-    /// Where to keep the PIN, sessions and log.
+    /// Where to keep the PIN and sessions, and on Windows the log.
     #[arg(long)]
     config_dir: Option<PathBuf>,
     /// Don't open the setup page in a browser when no PIN is set.

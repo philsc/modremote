@@ -399,6 +399,22 @@ mod tests {
     }
 
     #[test]
+    fn finds_a_conflict_in_a_folder_named_after_the_id_in_another_case() {
+        let (_tmp, game) = game();
+        // No mod.json, so only its name says which mod it is.
+        fs::create_dir_all(game.enabled_dir().join("Bags")).unwrap();
+
+        let zip = || zip_of(&[("mod.json", &manifest("bags", "2.0.0"))]);
+        match install_zip(&game, zip(), false) {
+            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["bags"]),
+            r => panic!("{r:?}"),
+        }
+        let r = install_zip(&game, zip(), true).unwrap();
+        assert_eq!(r.replaced, ["bags"]);
+        assert!(!game.enabled_dir().join("Bags").exists());
+    }
+
+    #[test]
     fn finds_a_conflict_in_a_folder_not_named_after_the_id() {
         let (_tmp, game) = game();
         let old = game.enabled_dir().join("Better-Bags-12-1-0");

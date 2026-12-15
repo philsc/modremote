@@ -100,13 +100,16 @@ impl Game {
 
     /// Every installed copy of the mod `id`, enabled ones first: the
     /// folders whose `mod.json` has that id, whatever they are named, and
-    /// the folder named after it, whatever its `mod.json` says.
+    /// the folder named after it (in any case, as on Windows), whatever its
+    /// `mod.json` says.
     pub fn copies_of(&self, id: &str) -> Result<Vec<(PathBuf, bool)>> {
         let mut copies = Vec::new();
         for (dir, enabled) in [(self.enabled_dir(), true), (self.disabled_dir(), false)] {
             for folder in subdirs(&dir)? {
                 let path = dir.join(&folder);
-                if folder == id || Manifest::read(&path).is_ok_and(|m| m.id == id) {
+                if folder.eq_ignore_ascii_case(id)
+                    || Manifest::read(&path).is_ok_and(|m| m.id == id)
+                {
                     copies.push((path, enabled));
                 }
             }

@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header, uri::Authority};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -81,6 +81,11 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// is how the page is opened. Otherwise a web page the user visits could
 /// point its own name at 127.0.0.1 (DNS rebinding) and send requests that
 /// look as if they came from the PC, e.g. to set the PIN.
+///
+/// Also refuses changes sent from another origin. `SameSite` cookies ignore
+/// the port, so a page served by another program on the same address would
+/// otherwise get to send the session cookie with an upload or a delete,
+/// which need no CORS preflight.
 async fn check_host(req: Request, next: Next) -> Response {
     let host = req
         .headers()
@@ -88,15 +93,36 @@ async fn check_host(req: Request, next: Next) -> Response {
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.parse::<Authority>().ok())
         .or_else(|| req.uri().authority().cloned());
-    if host.is_some_and(|h| host_allowed(h.host())) {
-        next.run(req).await
-    } else {
-        AppError::new(
+    let Some(host) = host.filter(|h| host_allowed(h.host())) else {
+        return AppError::new(
             StatusCode::FORBIDDEN,
             "open the page by the PC's IP address or as localhost",
         )
-        .into_response()
+        .into_response();
+    };
+    let reads = req.method() == Method::GET || req.method() == Method::HEAD;
+    if !reads && !origin_matches(req.headers(), &host) {
+        return AppError::new(
+            StatusCode::FORBIDDEN,
+            "changes are only accepted from this server's own page",
+        )
+        .into_response();
     }
+    next.run(req).await
+}
+
+/// Whether the request has no `Origin` (it isn't from a browser) or one
+/// for `host`.
+fn origin_matches(headers: &HeaderMap, host: &Authority) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    origin
+        .to_str()
+        .ok()
+        .and_then(|o| o.parse::<axum::http::Uri>().ok())
+        .and_then(|o| o.authority().cloned())
+        .is_some_and(|o| o.as_str().eq_ignore_ascii_case(host.as_str()))
 }
 
 fn host_allowed(host: &str) -> bool {
@@ -590,6 +616,48 @@ mod tests {
             let (status, _, _) = h.send(LOCAL, req).await;
             assert_eq!(status, StatusCode::OK, "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn refuses_changes_from_other_origins() {
+        let h = harness(|| false);
+        let cookie = h.log_in().await;
+        std::fs::create_dir_all(h.game.enabled_dir().join("bags")).unwrap();
+        // A page served by another program on the same address.
+        for origin in ["http://localhost:3000", "null", "http://evil.example"] {
+            let mut req = with(
+                &cookie,
+                Request::delete("/api/mods/bags")
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            req.headers_mut()
+                .insert(header::ORIGIN, HeaderValue::from_static(origin));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        }
+        assert!(h.game.enabled_dir().join("bags").is_dir());
+
+        // The page itself, and reads from anywhere.
+        let mut req = Request::get("/api/mods").body(Body::empty()).unwrap();
+        req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        let (status, _, _) = h.send(LOCAL, with(&cookie, req)).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut req = with(
+            &cookie,
+            Request::delete("/api/mods/bags")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://LOCALHOST:8787"),
+        );
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
 
     #[test]
