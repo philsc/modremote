@@ -84,7 +84,9 @@ fn App() -> impl IntoView {
             <Show when=move || ctx.session.get().is_some_and(|s| s.logged_in)>
                 <button class="link" on:click=move |_| {
                     spawn_local(async move {
-                        let _ = api::post_empty("/api/logout").await;
+                        if let Err(f) = api::post_empty("/api/logout").await {
+                            ctx.report(f);
+                        }
                         ctx.reload_session();
                     });
                 }>"Log out"</button>
@@ -131,6 +133,12 @@ fn Setup(lan_url: Option<String>) -> impl IntoView {
         spawn_local(async move {
             match api::post_json("/api/setup", &PinRequest { pin: p }).await {
                 Ok(_) => ctx.reload_session(),
+                // A PIN was set meanwhile (e.g. in another tab): move on to
+                // the login.
+                Err(f) if f.status == 409 => {
+                    ctx.error.set(Some(f.message));
+                    ctx.reload_session();
+                }
                 Err(f) => ctx.report(f),
             }
         });
@@ -247,7 +255,8 @@ fn Manager() -> impl IntoView {
 
     let running = move || status.get().is_some_and(|s| s.game_running);
     let no_game = move || status.get().is_some_and(|s| s.game_dir.is_none());
-    let locked = move || busy.get() || running() || no_game();
+    // Until the first status arrives, it isn't known whether the game runs.
+    let locked = move || busy.get() || status.get().is_none() || running() || no_game();
 
     // Runs a change, then shows the mods as they are now.
     let change = move |fut: Action| {
@@ -260,7 +269,12 @@ fn Manager() -> impl IntoView {
             load().await;
             match result {
                 Ok(notice) => ctx.notice.set(notice),
-                Err(f) => ctx.report(f),
+                Err(f) => {
+                    // Draws the cards again, so a switch that was flipped
+                    // shows the mod's state even if `load` failed too.
+                    mods.update(|_| {});
+                    ctx.report(f);
+                }
             }
             busy.set(false);
         });
@@ -337,6 +351,7 @@ fn ModCard(
         }
     };
     let name = m.name.clone();
+    let switch_label = format!("Enable {name}");
     let remove = move |_| {
         if !api::confirm(&format!("Delete {name}? Its folder is removed for good.")) {
             return;
@@ -367,6 +382,7 @@ fn ModCard(
                 <label class="switch" title=if enabled { "Turn off" } else { "Turn on" }>
                     <input
                         type="checkbox"
+                        aria-label=switch_label
                         prop:checked=enabled
                         prop:disabled=move || locked.get()
                         on:change=toggle

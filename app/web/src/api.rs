@@ -21,6 +21,17 @@ impl Failure {
             conflicts: Vec::new(),
         }
     }
+
+    /// The server answered with success, but its body couldn't be read.
+    fn bad_answer(status: u16, e: impl std::fmt::Display) -> Failure {
+        Failure {
+            status,
+            message: format!(
+                "The server's answer couldn't be read ({e}). Reload the page in case the server was updated."
+            ),
+            conflicts: Vec::new(),
+        }
+    }
 }
 
 async fn check(resp: Result<Response, gloo_net::Error>) -> Result<Response, Failure> {
@@ -54,7 +65,9 @@ fn capitalize(s: &str) -> String {
 
 pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, Failure> {
     let resp = check(Request::get(url).send().await).await?;
-    resp.json().await.map_err(Failure::network)
+    resp.json()
+        .await
+        .map_err(|e| Failure::bad_answer(resp.status(), e))
 }
 
 pub async fn post_json(url: &str, body: &impl Serialize) -> Result<(), Failure> {
@@ -87,7 +100,9 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
             let req: RequestBuilder = Request::post(url);
             let req = req.body(form).map_err(Failure::network)?;
             let resp = check(req.send().await).await?;
-            resp.json::<InstallResult>().await.map_err(Failure::network)
+            resp.json::<InstallResult>()
+                .await
+                .map_err(|e| Failure::bad_answer(resp.status(), e))
         }
     };
     let result = match send(false).await {
