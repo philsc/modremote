@@ -15,8 +15,9 @@ Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
 
 - **Turning a mod off** moves its folder to `<game>/mods-disabled/`, which EML
   doesn't read. EML has no list of enabled mods of its own.
-- **Uploading a mod you already have** asks before replacing it. The old copy
-  goes to `<game>/mods-backup/`.
+- **Uploading a mod you already have** (the same id in its `mod.json`,
+  whatever its folder is called) asks before replacing it. The old copy goes
+  to `<game>/mods-backup/`.
 - **While Enshrouded is running**, changes are refused, because the game only
   reads mods when it starts.
 - **Shroudtopia mods** are not supported, and neither is installing EML itself.
@@ -39,7 +40,13 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
   other web pages can't reach the server through a name of their own (DNS
   rebinding).
 - `modremote --reset-pin` forgets the PIN and logs out every device. A
-  server that is already running picks that up; it needn't be stopped.
+  server that is already running picks that up; it needn't be stopped. On
+  Windows the program isn't on the PATH and has no console, so run it as
+  below; it reports what it did in the log:
+
+  ```powershell
+  & "$env:LOCALAPPDATA\modremote\modremote.exe" --reset-pin   # result in %APPDATA%\modremote\server.log
+  ```
 
 Don't forward the port to the internet: the page uses plain HTTP.
 
@@ -47,11 +54,15 @@ Don't forward the port to the internet: the page uses plain HTTP.
 
 1. Copy `modremote.exe`, `install.ps1` and `uninstall.ps1` to the PC,
    all in one folder (see "Build" below for where they come from).
-2. Right-click `install.ps1` → **Run with PowerShell**, or run:
+2. Open PowerShell in that folder (in Explorer, type `powershell` in the
+   address bar and press Enter) and run:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File install.ps1
    ```
+
+   Running it this way keeps its messages and any error on screen; right-click
+   → **Run with PowerShell** closes the window as soon as it ends.
 
    Add `-GameDir "D:\SteamLibrary\steamapps\common\Enshrouded"` if the game
    isn't found automatically, or `-Port 8787` to pick a different port.

@@ -33,6 +33,10 @@ if ($running) {
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
 Copy-Item -Force $Exe $target
+# A downloaded exe carries the Mark of the Web, which Copy-Item keeps. It
+# would make Windows ask before starting the unsigned exe, also at logon,
+# where nobody may see the prompt.
+Unblock-File -LiteralPath $target
 
 $arguments = "--listen 0.0.0.0:$Port"
 if ($GameDir) { $arguments += " --game-dir `"$GameDir`"" }
