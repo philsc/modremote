@@ -11,10 +11,11 @@ pub const MAX_PIN_LEN: usize = 32;
 pub const MAX_MOD_ID_LEN: usize = 64;
 
 /// Names Windows reserves for devices, which can't be folder names there.
-/// Mod ids have no dots, so `con.txt` and the like can't occur.
+/// The superscript `COM¹` and the like can't occur, since ids are ASCII,
+/// and mod ids have no dots, so `con.txt` and the like can't occur.
 const WINDOWS_RESERVED: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 /// One mod folder, enabled or not.
@@ -125,7 +126,9 @@ mod tests {
 
     #[test]
     fn mod_ids_are_valid_folder_names_on_windows() {
-        for id in ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"] {
+        for id in [
+            "con", "prn", "aux", "nul", "com0", "com1", "com9", "lpt0", "lpt1", "lpt9",
+        ] {
             assert!(!valid_mod_id(id), "{id}");
         }
         assert!(valid_mod_id("console"));
