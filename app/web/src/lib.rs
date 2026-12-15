@@ -1,0 +1,406 @@
+//! The page: set a PIN or log in, then list, toggle, delete and upload mods.
+
+mod api;
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use modremote_core::{MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin};
+use wasm_bindgen::prelude::*;
+
+use crate::api::Failure;
+
+/// A change to the mods, which resolves to a note on what it did.
+type Action = std::pin::Pin<Box<dyn Future<Output = Result<Option<String>, Failure>>>>;
+
+/// What every part of the page shares.
+#[derive(Clone, Copy)]
+struct Ctx {
+    session: RwSignal<Option<Session>>,
+    /// The last error, shown until dismissed or the next action.
+    error: RwSignal<Option<String>>,
+    /// A short note on what the last action did.
+    notice: RwSignal<Option<String>>,
+}
+
+impl Ctx {
+    /// Fetches the session again, which shows the login when it ended.
+    fn reload_session(self) {
+        spawn_local(async move {
+            match api::get_json::<Session>("/api/session").await {
+                Ok(s) => self.session.set(Some(s)),
+                Err(f) => self.error.set(Some(f.message)),
+            }
+        });
+    }
+
+    fn report(self, f: Failure) {
+        if f.status == 401 {
+            self.reload_session();
+        } else {
+            self.error.set(Some(f.message));
+        }
+    }
+}
+
+#[component]
+fn App() -> impl IntoView {
+    let ctx = Ctx {
+        session: RwSignal::new(None),
+        error: RwSignal::new(None),
+        notice: RwSignal::new(None),
+    };
+    provide_context(ctx);
+    ctx.reload_session();
+
+    let body = move || match ctx.session.get() {
+        None => view! { <p class="muted">"Loading…"</p> }.into_any(),
+        Some(s) if s.logged_in => view! { <Manager /> }.into_any(),
+        Some(s) if s.needs_setup && s.setup_allowed => {
+            view! { <Setup lan_url=s.lan_url /> }.into_any()
+        }
+        Some(s) if s.needs_setup => view! {
+            <section class="card">
+                <h2>"Set a PIN first"</h2>
+                <p>
+                    "No PIN is set yet. On the gaming PC, open "
+                    <code>"http://localhost:8787"</code>
+                    " to choose one, then come back here."
+                </p>
+            </section>
+        }
+        .into_any(),
+        Some(_) => view! { <Login /> }.into_any(),
+    };
+
+    view! {
+        <header>
+            <h1>"Mod Remote" <span class="game">"Enshrouded"</span></h1>
+            <Show when=move || ctx.session.get().is_some_and(|s| s.logged_in)>
+                <button class="link" on:click=move |_| {
+                    spawn_local(async move {
+                        let _ = api::post_empty("/api/logout").await;
+                        ctx.reload_session();
+                    });
+                }>"Log out"</button>
+            </Show>
+        </header>
+        <main>
+            {move || ctx.error.get().map(|e| view! {
+                <div class="banner error" role="alert">
+                    <span>{e}</span>
+                    <button class="link" on:click=move |_| ctx.error.set(None)>"Dismiss"</button>
+                </div>
+            })}
+            {move || ctx.notice.get().map(|n| view! {
+                <div class="banner notice" role="status">
+                    <span>{n}</span>
+                    <button class="link" on:click=move |_| ctx.notice.set(None)>"OK"</button>
+                </div>
+            })}
+            {body}
+        </main>
+    }
+}
+
+/// Choosing the PIN, on the PC itself.
+#[component]
+fn Setup(lan_url: Option<String>) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let pin = RwSignal::new(String::new());
+    let again = RwSignal::new(String::new());
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let (p, a) = (pin.get(), again.get());
+        if !valid_pin(&p) {
+            ctx.error.set(Some(format!(
+                "The PIN must be at least {MIN_PIN_LEN} digits."
+            )));
+            return;
+        }
+        if p != a {
+            ctx.error.set(Some("The two PINs differ.".into()));
+            return;
+        }
+        ctx.error.set(None);
+        spawn_local(async move {
+            match api::post_json("/api/setup", &PinRequest { pin: p }).await {
+                Ok(_) => ctx.reload_session(),
+                Err(f) => ctx.report(f),
+            }
+        });
+    };
+    view! {
+        <form class="card" on:submit=submit>
+            <h2>"Choose a PIN"</h2>
+            <p>"Your phone will ask for it once. Use digits only, at least " {MIN_PIN_LEN} "."</p>
+            <PinInput value=pin label="PIN" autocomplete="new-password" />
+            <PinInput value=again label="PIN again" autocomplete="new-password" />
+            <button type="submit" class="primary">"Set PIN"</button>
+            {lan_url.map(|url| view! {
+                <p class="muted">"Then, on your phone (on the same Wi-Fi), open " <code>{url}</code></p>
+            })}
+        </form>
+    }
+}
+
+#[component]
+fn Login() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let pin = RwSignal::new(String::new());
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let p = pin.get();
+        ctx.error.set(None);
+        spawn_local(async move {
+            match api::post_json("/api/login", &PinRequest { pin: p }).await {
+                Ok(_) => ctx.reload_session(),
+                Err(f) => {
+                    pin.set(String::new());
+                    ctx.error.set(Some(f.message));
+                }
+            }
+        });
+    };
+    view! {
+        <form class="card" on:submit=submit>
+            <h2>"Log in"</h2>
+            <PinInput value=pin label="PIN" autocomplete="current-password" />
+            <button type="submit" class="primary">"Log in"</button>
+        </form>
+    }
+}
+
+#[component]
+fn PinInput(
+    value: RwSignal<String>,
+    label: &'static str,
+    autocomplete: &'static str,
+) -> impl IntoView {
+    view! {
+        <label class="field">
+            <span>{label}</span>
+            <input
+                type="password"
+                inputmode="numeric"
+                pattern="[0-9]*"
+                autocomplete=autocomplete
+                required
+                prop:value=move || value.get()
+                on:input=move |ev| value.set(event_target_value(&ev))
+            />
+        </label>
+    }
+}
+
+/// The mods, once logged in.
+#[component]
+fn Manager() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let status = RwSignal::new(None::<Status>);
+    let mods = RwSignal::new(None::<Vec<ModInfo>>);
+    let busy = RwSignal::new(false);
+
+    // Fetches the game's state and the mods again.
+    let load = move || async move {
+        match api::get_json::<Status>("/api/status").await {
+            Ok(s) => status.set(Some(s)),
+            Err(f) => return ctx.report(f),
+        }
+        match api::get_json::<Vec<ModInfo>>("/api/mods").await {
+            Ok(m) => mods.set(Some(m)),
+            Err(f) => ctx.report(f),
+        }
+    };
+    spawn_local(load());
+    // The game may start or stop at any time.
+    let poll = set_interval_with_handle(
+        move || {
+            spawn_local(async move {
+                if let Ok(s) = api::get_json::<Status>("/api/status").await {
+                    status.set(Some(s));
+                }
+            })
+        },
+        std::time::Duration::from_secs(5),
+    )
+    .ok();
+    on_cleanup(move || {
+        if let Some(p) = poll {
+            p.clear();
+        }
+    });
+
+    let running = move || status.get().is_some_and(|s| s.game_running);
+    let locked = move || busy.get() || running();
+
+    // Runs a change, then shows the mods as they are now.
+    let change = move |fut: Action| {
+        busy.set(true);
+        ctx.error.set(None);
+        ctx.notice.set(None);
+        spawn_local(async move {
+            let result = fut.await;
+            // The note goes with the list it describes.
+            load().await;
+            match result {
+                Ok(notice) => ctx.notice.set(notice),
+                Err(f) => ctx.report(f),
+            }
+            busy.set(false);
+        });
+    };
+
+    let file_input = NodeRef::<leptos::html::Input>::new();
+    let on_file = move |_| {
+        let Some(input) = file_input.get() else {
+            return;
+        };
+        let Some(file) = input.files().and_then(|files| files.get(0)) else {
+            return;
+        };
+        input.set_value("");
+        change(Box::pin(api::upload(file)));
+    };
+
+    view! {
+        {move || status.get().map(|s| view! { <StatusBar status=s /> })}
+
+        <section class="upload">
+            <input
+                type="file"
+                id="zip"
+                accept=".zip,application/zip"
+                node_ref=file_input
+                on:change=on_file
+                prop:disabled=locked
+            />
+            <label for="zip" class="button primary" class:disabled=locked>
+                {move || if busy.get() { "Working…" } else { "Upload a mod zip" }}
+            </label>
+            <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
+        </section>
+
+        {move || match mods.get() {
+            None => view! { <p class="muted">"Loading…"</p> }.into_any(),
+            Some(list) if list.is_empty() => view! {
+                <p class="muted empty">"No mods installed yet."</p>
+            }
+            .into_any(),
+            Some(list) => view! {
+                <ul class="mods">
+                    {list
+                        .into_iter()
+                        .map(|m| view! { <ModCard m=m locked=Signal::derive(locked) change=change /> })
+                        .collect_view()}
+                </ul>
+            }
+            .into_any(),
+        }}
+    }
+}
+
+#[component]
+fn ModCard(
+    m: ModInfo,
+    locked: Signal<bool>,
+    change: impl Fn(Action) + Copy + 'static,
+) -> impl IntoView {
+    let folder = m.folder.clone();
+    let enabled = m.enabled;
+    let toggle = {
+        let folder = folder.clone();
+        move |_| {
+            let folder = folder.clone();
+            change(Box::pin(async move {
+                let action = if enabled { "disable" } else { "enable" };
+                api::post_empty(&format!("/api/mods/{}/{action}", api::encode(&folder))).await?;
+                Ok(None)
+            }));
+        }
+    };
+    let name = m.name.clone();
+    let remove = move |_| {
+        if !api::confirm(&format!("Delete {name}? Its folder is removed for good.")) {
+            return;
+        }
+        let folder = folder.clone();
+        let name = name.clone();
+        change(Box::pin(async move {
+            api::delete(&format!("/api/mods/{}", api::encode(&folder))).await?;
+            Ok(Some(format!("Deleted {name}.")))
+        }));
+    };
+    let byline = [
+        m.version.as_ref().map(|v| format!("v{v}")),
+        (!m.authors.is_empty()).then(|| format!("by {}", m.authors.join(", "))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+
+    view! {
+        <li class="card mod" class:off=!enabled>
+            <div class="mod-head">
+                <div class="mod-title">
+                    <h3>{m.name.clone()}</h3>
+                    <p class="muted">{byline}</p>
+                </div>
+                <label class="switch" title=if enabled { "Turn off" } else { "Turn on" }>
+                    <input
+                        type="checkbox"
+                        prop:checked=enabled
+                        prop:disabled=move || locked.get()
+                        on:change=toggle
+                    />
+                    <span class="slider"></span>
+                </label>
+            </div>
+            {m.description.clone().map(|d| view! { <p>{d}</p> })}
+            {m.problem.clone().map(|p| view! { <p class="warning">"⚠ " {p}</p> })}
+            <div class="mod-foot">
+                <code class="muted">{m.folder.clone()}</code>
+                <button class="link danger" on:click=remove prop:disabled=move || locked.get()>"Delete"</button>
+            </div>
+        </li>
+    }
+}
+
+#[component]
+fn StatusBar(status: Status) -> impl IntoView {
+    let game = match &status.game_dir {
+        None => view! {
+            <li class="bad">"Enshrouded's folder wasn't found. Start the server with --game-dir."</li>
+        }
+        .into_any(),
+        Some(_) if status.game_running => view! {
+            <li class="bad">"Enshrouded is running. Quit it to change mods: it reads them only when it starts."</li>
+        }
+        .into_any(),
+        Some(_) => view! { <li class="good">"Enshrouded isn't running, so mods can be changed."</li> }.into_any(),
+    };
+    let eml = status.game_dir.is_some().then(|| {
+        if status.eml_installed {
+            view! { <li class="good">"EML, the mod loader, is installed."</li> }.into_any()
+        } else {
+            view! {
+                <li class="bad">
+                    "EML, the mod loader, isn't installed, so no mod will load. Put its dbghelp.dll in the game folder."
+                </li>
+            }
+            .into_any()
+        }
+    });
+    view! {
+        <ul class="status">
+            {game}
+            {eml}
+        </ul>
+    }
+}
+
+#[wasm_bindgen(start)]
+pub fn start() {
+    console_error_panic_hook::set_once();
+    leptos::mount::mount_to_body(App);
+}

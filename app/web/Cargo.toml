@@ -1,0 +1,30 @@
+[package]
+name = "modremote_web"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+console_error_panic_hook.workspace = true
+gloo-net.workspace = true
+leptos.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+modremote_core = { path = "../core" }
+web-sys = { workspace = true, features = [
+  "Blob",
+  "Document",
+  "Event",
+  "File",
+  "FileList",
+  "FormData",
+  "HtmlInputElement",
+  "Location",
+  "Window",
+] }
