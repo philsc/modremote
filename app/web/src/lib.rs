@@ -37,14 +37,18 @@ impl Ctx {
     /// device was logged out elsewhere), so it says so and shows the login.
     fn report(self, f: Failure) {
         if f.status == 401 {
-            self.error.set(Some(
-                "You were logged out, so any change you just made wasn't applied. Log in again."
-                    .into(),
-            ));
-            self.reload_session();
+            self.logged_out(
+                "You were logged out, so any change you just made wasn't applied. Log in again.",
+            );
         } else {
             self.error.set(Some(f.message));
         }
+    }
+
+    /// Says the session ended with `message`, and shows the login.
+    fn logged_out(self, message: &str) {
+        self.error.set(Some(message.into()));
+        self.reload_session();
     }
 }
 
@@ -216,30 +220,35 @@ fn Manager() -> impl IntoView {
     let stale = RwSignal::new(false);
     let busy = RwSignal::new(false);
 
-    // Fetches the game's state and the mods again. Without the game's
-    // folder there are no mods to list; the status bar says why.
-    let load = move || async move {
-        match api::get_json::<Status>("/api/status").await {
-            Ok(s) if s.game_dir.is_none() => return status.set(Some(s)),
-            Ok(s) => status.set(Some(s)),
-            Err(f) => return ctx.report(f),
+    // Fetches the game's state, and the mods unless `status_only`. Without
+    // the game's folder there are no mods to list; the status bar says why.
+    let fetch = move |status_only: bool| async move {
+        let s = api::get_json::<Status>("/api/status").await?;
+        let no_game = s.game_dir.is_none();
+        status.set(Some(s));
+        if !status_only && !no_game {
+            mods.set(Some(api::get_json::<Vec<ModInfo>>("/api/mods").await?));
         }
-        match api::get_json::<Vec<ModInfo>>("/api/mods").await {
-            Ok(m) => mods.set(Some(m)),
-            Err(f) => ctx.report(f),
+        Ok::<(), Failure>(())
+    };
+    // Fetches both again, and shows what went wrong.
+    let load = move || async move {
+        if let Err(f) = fetch(false).await {
+            ctx.report(f);
         }
     };
     spawn_local(load());
-    // The game may start or stop at any time.
+    // The game may start or stop at any time. Until the mods have loaded
+    // once (the first fetch may have failed), the poll fetches them too.
     let poll = set_interval_with_handle(
         move || {
             spawn_local(async move {
-                match api::get_json::<Status>("/api/status").await {
-                    Ok(s) => {
-                        status.set(Some(s));
-                        stale.set(false);
+                match fetch(mods.get_untracked().is_some()).await {
+                    Ok(()) => stale.set(false),
+                    // The user most likely hasn't just changed anything.
+                    Err(f) if f.status == 401 => {
+                        ctx.logged_out("You were logged out. Log in again.")
                     }
-                    Err(f) if f.status == 401 => ctx.report(f),
                     Err(_) => stale.set(true),
                 }
             })
@@ -267,14 +276,12 @@ fn Manager() -> impl IntoView {
             let result = fut.await;
             // The note goes with the list it describes.
             load().await;
+            // Draws the cards again, so a switch that was flipped shows the
+            // mod's state even when `load` failed.
+            mods.update(|_| {});
             match result {
                 Ok(notice) => ctx.notice.set(notice),
-                Err(f) => {
-                    // Draws the cards again, so a switch that was flipped
-                    // shows the mod's state even if `load` failed too.
-                    mods.update(|_| {});
-                    ctx.report(f);
-                }
+                Err(f) => ctx.report(f),
             }
             busy.set(false);
         });
