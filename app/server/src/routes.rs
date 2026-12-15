@@ -40,7 +40,7 @@ pub struct AppState {
     /// Whether the game is running. Tests replace the real check.
     pub game_running: fn() -> bool,
     /// Held while mods are changed, so that changes don't interleave.
-    pub changes: tokio::sync::Mutex<()>,
+    pub changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -391,12 +391,16 @@ async fn upload(
     let mut zip = zip.ok_or_else(|| bad("the form has no file".into()))?;
     std::io::Seek::rewind(&mut zip).map_err(anyhow::Error::from)?;
 
-    let _changes = state.changes.lock().await;
+    // The install goes on even if the client goes away and this handler is
+    // dropped, so the lock goes with it rather than staying here.
+    let changes = state.changes.clone().lock_owned().await;
     let game = require_stopped(&state).await?.clone();
-    let result =
-        tokio::task::spawn_blocking(move || install::install_zip(&game, zip, query.replace))
-            .await
-            .map_err(anyhow::Error::from)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let _changes = changes;
+        install::install_zip(&game, zip, query.replace)
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
     match result {
         Ok(r) => Ok(Json(r)),
         Err(InstallError::Conflicts(ids)) => Err(AppError(

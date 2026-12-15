@@ -109,13 +109,21 @@ impl Auth {
     pub fn set_pin(&self, pin: &str) -> Result<String> {
         let mut state = self.lock();
         let salt = random_hex();
-        state.stored = Stored {
-            pin_hash: hash_pin(&salt, pin),
-            pin_salt: salt,
-            sessions: Vec::new(),
-        };
+        let old = std::mem::replace(
+            &mut state.stored,
+            Stored {
+                pin_hash: hash_pin(&salt, pin),
+                pin_salt: salt,
+                sessions: Vec::new(),
+            },
+        );
         let token = new_session(&mut state.stored);
-        self.save(&mut state)?;
+        // A PIN that couldn't be saved isn't set, so setting it can be
+        // tried again.
+        if let Err(e) = self.save(&mut state) {
+            state.stored = old;
+            return Err(e);
+        }
         Ok(token)
     }
 
@@ -303,6 +311,21 @@ mod tests {
         // Nor does it write the old PIN back.
         auth.logout(&token);
         assert!(Auth::load(&path).unwrap().needs_setup());
+    }
+
+    #[test]
+    fn a_pin_that_cant_be_saved_isnt_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let auth = Auth::load(&path).unwrap();
+        // The file is written through this one, so the save fails.
+        fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(auth.set_pin("1234").is_err());
+        assert!(auth.needs_setup());
+
+        fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        let token = auth.set_pin("1234").unwrap();
+        assert!(auth.check(&token));
     }
 
     #[test]
