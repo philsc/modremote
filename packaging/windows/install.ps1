@@ -25,9 +25,13 @@ $dir = Join-Path $env:LOCALAPPDATA "modremote"
 $target = Join-Path $dir "modremote.exe"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
-# Stop a running copy so the exe can be replaced.
-Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
+# Stop this user's running copy, and wait until Windows lets go of the exe,
+# so that it can be replaced.
+$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }
+if ($running) {
+    $running | Stop-Process -Force
+    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+}
 Copy-Item -Force $Exe $target
 
 $arguments = "--listen 0.0.0.0:$Port"
@@ -43,15 +47,27 @@ $link.Description = "Manage game mods from your phone"
 $link.Save()
 
 # The rule allows the program rather than a port, so it stays right when
-# the script runs again with another -Port.
-$rule = "Mod Remote web page"
-if (-not (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) {
+# the script runs again with another -Port. Each Windows user has their own
+# copy of the program, so each gets their own rule.
+$rule = "Mod Remote web page ($env:USERNAME)"
+function Test-FirewallRule {
+    $rules = Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue
+    if (-not $rules) { return $false }
+    return @($rules | Get-NetFirewallApplicationFilter).Program -contains $target
+}
+if (-not (Test-FirewallRule)) {
     Write-Host "Letting Mod Remote through the firewall on private networks (needs administrator rights)..."
+    $name = $rule -replace "'", "''"
     $program = $target -replace "'", "''"
-    $cmd = "New-NetFirewallRule -DisplayName '$rule' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -Program '$program'"
+    # A rule of that name for another path is replaced.
+    $cmd = "Remove-NetFirewallRule -DisplayName '$name' -ErrorAction SilentlyContinue; " +
+        "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -Program '$program'"
+    # Declining the prompt throws; a command that fails in the elevated
+    # window doesn't, so look for the rule afterwards either way.
     try {
         Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
-    } catch {
+    } catch { }
+    if (-not (Test-FirewallRule)) {
         Write-Warning "The firewall rule wasn't added, so the phone may not reach the PC. Run install.ps1 again to retry."
     }
 }

@@ -1,39 +1,49 @@
-load("@bazel_lib//lib:copy_file.bzl", "copy_file")
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("@bazel_lib//lib:transitions.bzl", "platform_transition_binary")
 
-# What to copy to each PC, with the binary under its installed name:
-#   bazel build -c opt //packaging:linux
-#   bazel build -c opt --config=windows //packaging:windows
-copy_file(
-    name = "linux_exe",
-    src = "//app/server",
-    out = "linux/modremote",
-    is_executable = True,
-    tags = ["manual"],
+# What to copy to each PC, as a folder with the binary under its installed
+# name. Each builds the server for its own platform, whatever --platforms
+# says:
+#   bazel build -c opt //packaging:linux    # bazel-bin/packaging/linux/
+#   bazel build -c opt //packaging:windows  # bazel-bin/packaging/windows/
+platform_transition_binary(
+    name = "linux_server",
+    basename = "modremote",
+    binary = "//app/server",
+    target_platform = "//tools/platforms:linux_x86_64",
 )
 
-filegroup(
+copy_to_directory(
     name = "linux",
     srcs = [
         "linux/modremote.service",
-        ":linux_exe",
+        ":linux_server",
     ],
-    tags = ["manual"],
+    # Only the renamed binary, not the server's own outputs.
+    include_srcs_packages = ["packaging"],
+    replace_prefixes = {
+        "linux/": "",
+        "linux_server/": "",
+    },
 )
 
-copy_file(
-    name = "windows_exe",
-    src = "//app/server",
-    out = "windows/modremote.exe",
-    is_executable = True,
-    tags = ["manual"],
+platform_transition_binary(
+    name = "windows_server",
+    basename = "modremote.exe",
+    binary = "//app/server",
+    target_platform = "//tools/platforms:windows_x86_64",
 )
 
-filegroup(
+copy_to_directory(
     name = "windows",
     srcs = [
         "windows/install.ps1",
         "windows/uninstall.ps1",
-        ":windows_exe",
+        ":windows_server",
     ],
-    tags = ["manual"],
+    include_srcs_packages = ["packaging"],
+    replace_prefixes = {
+        "windows/": "",
+        "windows_server/": "",
+    },
 )

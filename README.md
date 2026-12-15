@@ -30,12 +30,16 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
 - Each phone logs in once and stays logged in.
 - After 5 wrong PINs, logins are refused for a minute. Each time that
   happens again the wait doubles, up to a day, until the right PIN is
-  entered.
+  entered. This counts every device's wrong PINs together, so if someone
+  else's keep you out, log in on the PC itself: the wait doesn't apply
+  there, and the right PIN ends it for everyone. Restarting the program
+  ends it too.
 - The page only answers when opened by the PC's IP address, or as
   `localhost` on the PC. Names like `my-pc.local` are refused, so that
   other web pages can't reach the server through a name of their own (DNS
   rebinding).
-- `modremote --reset-pin` forgets the PIN and logs out every device.
+- `modremote --reset-pin` forgets the PIN and logs out every device. A
+  server that is already running picks that up; it needn't be stopped.
 
 Don't forward the port to the internet: the page uses plain HTTP.
 
@@ -109,10 +113,10 @@ toolchain is the hermetic `llvm` module, which cross-compiles for Windows
 file with the page built in.
 
 ```sh
-bazel test //...                                        # all tests
-bazel build -c opt //packaging:linux                    # bazel-bin/packaging/linux/
-bazel build -c opt --config=windows //packaging:windows # bazel-bin/packaging/windows/
-bazel build --config=lint //...                         # clippy
+bazel test //...                          # all tests
+bazel build -c opt //packaging:linux      # bazel-bin/packaging/linux/
+bazel build -c opt //packaging:windows    # bazel-bin/packaging/windows/
+bazel build --config=lint //...           # clippy
 ```
 
 If your Bazel settings keep build outputs remote (`--remote_download_minimal`),
@@ -129,8 +133,10 @@ Layout:
   - `game.rs`: checking whether the game is running.
 - `app/web`: the page, in Leptos (client-side rendered), compiled to
   WebAssembly with wasm-bindgen.
-- `tools/platforms`: the Windows platform, and the config_settings that the
-  crates' `select()`s use. rules_rust's own don't include the gnullvm triple.
+- `packaging`: the files to copy to each PC. Each target builds the server
+  for its own platform.
+- `tools/platforms`: the Linux and Windows platforms, and the
+  config_settings that the crates' `select()`s use. rules_rust's own don't include the gnullvm triple.
 
 After editing a `Cargo.toml`:
 
