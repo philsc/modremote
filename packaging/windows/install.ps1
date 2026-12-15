@@ -6,6 +6,9 @@
 #
 # Run from the folder with the exe:
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-GameDir "D:\SteamLibrary\steamapps\common\Enshrouded"] [-Port 8787]
+# Running it again (e.g. to update) keeps the -GameDir and -Port of the
+# last run unless they are given again. -GameDir "" goes back to finding
+# the game through Steam.
 param(
     [string]$Exe = (Join-Path $PSScriptRoot "modremote.exe"),
     [string]$GameDir = "",
@@ -14,6 +17,15 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
+
+# The last run's options, from the Startup shortcut it made.
+$shell = New-Object -ComObject WScript.Shell
+$linkPath = Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk"
+$previous = if (Test-Path -LiteralPath $linkPath) { $shell.CreateShortcut($linkPath).Arguments } else { "" }
+if (-not $PSBoundParameters.ContainsKey("Port") -and $previous -match '--listen \S+:(\d+)') {
+    $Port = [int]$Matches[1]
+}
+$gameArg = ""
 if ($GameDir) {
     # The program starts in its own folder, so a relative path must become
     # an absolute one. A trailing backslash (as in D:\) would escape the
@@ -21,6 +33,10 @@ if ($GameDir) {
     # program as D:\.
     $GameDir = (Resolve-Path -LiteralPath $GameDir).Path
     if ($GameDir.EndsWith('\')) { $GameDir += '\' }
+    $gameArg = " --game-dir `"$GameDir`""
+} elseif (-not $PSBoundParameters.ContainsKey("GameDir") -and $previous -match ' --game-dir ".*"') {
+    # Already resolved and quoted by the run that wrote it.
+    $gameArg = $Matches[0]
 }
 
 $dir = Join-Path $env:LOCALAPPDATA "modremote"
@@ -43,12 +59,9 @@ Copy-Item -Force $Exe $target
 # where nobody may see the prompt.
 Unblock-File -LiteralPath $target
 
-$arguments = "--listen 0.0.0.0:$Port"
-if ($GameDir) { $arguments += " --game-dir `"$GameDir`"" }
+$arguments = "--listen 0.0.0.0:$Port$gameArg"
 
-$startup = [Environment]::GetFolderPath("Startup")
-$shell = New-Object -ComObject WScript.Shell
-$link = $shell.CreateShortcut((Join-Path $startup "Mod Remote.lnk"))
+$link = $shell.CreateShortcut($linkPath)
 $link.TargetPath = $target
 $link.Arguments = $arguments
 $link.WorkingDirectory = $dir

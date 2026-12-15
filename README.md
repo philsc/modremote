@@ -66,6 +66,8 @@ Don't forward the port to the internet: the page uses plain HTTP.
 
    Add `-GameDir "D:\SteamLibrary\steamapps\common\Enshrouded"` if the game
    isn't found automatically, or `-Port 8787` to pick a different port.
+   Running the script again, e.g. to update the program, keeps these unless
+   you give them again; `-GameDir ""` goes back to finding the game.
 3. The script:
    - copies the program to `%LOCALAPPDATA%\modremote`
    - starts it at every logon (with no window)
