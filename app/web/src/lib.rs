@@ -33,8 +33,14 @@ impl Ctx {
         });
     }
 
+    /// Shows `f`. A 401 means the session ended (the PIN was reset, or this
+    /// device was logged out elsewhere), so it says so and shows the login.
     fn report(self, f: Failure) {
         if f.status == 401 {
+            self.error.set(Some(
+                "You were logged out, so any change you just made wasn't applied. Log in again."
+                    .into(),
+            ));
             self.reload_session();
         } else {
             self.error.set(Some(f.message));
@@ -198,6 +204,8 @@ fn Manager() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let status = RwSignal::new(None::<Status>);
     let mods = RwSignal::new(None::<Vec<ModInfo>>);
+    // The last poll failed, so the status may be out of date.
+    let stale = RwSignal::new(false);
     let busy = RwSignal::new(false);
 
     // Fetches the game's state and the mods again. Without the game's
@@ -218,8 +226,13 @@ fn Manager() -> impl IntoView {
     let poll = set_interval_with_handle(
         move || {
             spawn_local(async move {
-                if let Ok(s) = api::get_json::<Status>("/api/status").await {
-                    status.set(Some(s));
+                match api::get_json::<Status>("/api/status").await {
+                    Ok(s) => {
+                        status.set(Some(s));
+                        stale.set(false);
+                    }
+                    Err(f) if f.status == 401 => ctx.report(f),
+                    Err(_) => stale.set(true),
                 }
             })
         },
@@ -266,7 +279,7 @@ fn Manager() -> impl IntoView {
     };
 
     view! {
-        {move || status.get().map(|s| view! { <StatusBar status=s /> })}
+        {move || status.get().map(|s| view! { <StatusBar status=s stale=stale.get() /> })}
 
         <Show when=move || !no_game()>
             <section class="upload">
@@ -372,7 +385,7 @@ fn ModCard(
 }
 
 #[component]
-fn StatusBar(status: Status) -> impl IntoView {
+fn StatusBar(status: Status, stale: bool) -> impl IntoView {
     let game = match &status.game_dir {
         None => view! {
             <li class="bad">"Enshrouded's folder wasn't found. Start the server with --game-dir."</li>
@@ -396,8 +409,12 @@ fn StatusBar(status: Status) -> impl IntoView {
             .into_any()
         }
     });
+    let stale = stale.then(|| {
+        view! { <li class="bad">"The server isn't answering, so this may be out of date."</li> }
+    });
     view! {
         <ul class="status">
+            {stale}
             {game}
             {eml}
         </ul>
