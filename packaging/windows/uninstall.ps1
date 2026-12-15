@@ -2,10 +2,10 @@
 # %APPDATA%\modremote are kept; delete that folder too to forget them.
 $ErrorActionPreference = "Continue"
 $dir = Join-Path $env:LOCALAPPDATA "modremote"
-$target = Join-Path $dir "modremote.exe"
-# Stop this user's copy, and wait until Windows lets go of the exe so that
-# its folder can be removed.
-$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }
+# Stop this user's copies, wherever they run from, and wait until Windows
+# lets go of the exe so that its folder can be removed.
+$session = (Get-Process -Id $PID).SessionId
+$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
 if ($running) {
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue

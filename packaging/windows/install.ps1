@@ -16,18 +16,23 @@ $ErrorActionPreference = "Stop"
 if (-not (Test-Path $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
 if ($GameDir) {
     # The program starts in its own folder, so a relative path must become
-    # an absolute one. A trailing backslash would escape the closing quote
-    # of --game-dir "...".
-    $GameDir = (Resolve-Path -LiteralPath $GameDir).Path.TrimEnd('\')
+    # an absolute one. A trailing backslash (as in D:\) would escape the
+    # closing quote of --game-dir "...", so it's doubled: "D:\\" reaches the
+    # program as D:\.
+    $GameDir = (Resolve-Path -LiteralPath $GameDir).Path
+    if ($GameDir.EndsWith('\')) { $GameDir += '\' }
 }
 
 $dir = Join-Path $env:LOCALAPPDATA "modremote"
 $target = Join-Path $dir "modremote.exe"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
-# Stop this user's running copy, and wait until Windows lets go of the exe,
-# so that it can be replaced.
-$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }
+# Stop this user's running copies, and wait until Windows lets go of the
+# exe, so that it can be replaced. That includes one started from anywhere
+# else (e.g. by double-clicking modremote.exe in Downloads), which would
+# keep the port.
+$session = (Get-Process -Id $PID).SessionId
+$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
 if ($running) {
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
@@ -76,7 +81,14 @@ if (-not (Test-FirewallRule)) {
     }
 }
 
-Start-Process -FilePath $target -ArgumentList $arguments -WorkingDirectory $dir
+$server = Start-Process -FilePath $target -ArgumentList $arguments -WorkingDirectory $dir -PassThru
+# It exits right away when it can't start, e.g. when another program has
+# the port. Why is in the log.
+Start-Sleep -Seconds 2
+if ($server.HasExited) {
+    Write-Warning "Installed to $target, but it stopped right after starting. See why in $env:APPDATA\modremote\server.log"
+    exit 1
+}
 Write-Host "Installed to $target and started it. It starts again at every logon."
 Write-Host "A browser opens on this PC to choose a PIN the first time."
 Write-Host "Log: $env:APPDATA\modremote\server.log"

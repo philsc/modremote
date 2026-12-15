@@ -106,7 +106,7 @@ systemctl --user enable --now modremote
 ```
 --game-dir <DIR>     the Enshrouded folder, with enshrouded.exe (default: found through Steam)
 --listen <ADDR>      address and port to serve on (default: 0.0.0.0:8787)
---config-dir <DIR>   where the PIN, sessions and log are kept
+--config-dir <DIR>   where the PIN and sessions are kept, and on Windows the log
                      (default: %APPDATA%\modremote or ~/.config/modremote)
 --no-browser         don't open the PIN setup page on start
 --reset-pin          forget the PIN and log out every device, then exit
