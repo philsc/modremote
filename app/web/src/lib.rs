@@ -25,10 +25,30 @@ struct Ctx {
 impl Ctx {
     /// Fetches the session again, which shows the login when it ended.
     fn reload_session(self) {
+        self.fetch_session(false);
+    }
+
+    /// Without a session the page has nothing to show, so while there is
+    /// none (e.g. the server is restarting), this tries again every few
+    /// seconds, and clears its own error once it gets one.
+    fn fetch_session(self, retrying: bool) {
         spawn_local(async move {
             match api::get_json::<Session>("/api/session").await {
-                Ok(s) => self.session.set(Some(s)),
-                Err(f) => self.error.set(Some(f.message)),
+                Ok(s) => {
+                    if retrying {
+                        self.error.set(None);
+                    }
+                    self.session.set(Some(s));
+                }
+                Err(f) => {
+                    self.error.set(Some(f.message));
+                    if self.session.get_untracked().is_none() {
+                        set_timeout(
+                            move || self.fetch_session(true),
+                            std::time::Duration::from_secs(3),
+                        );
+                    }
+                }
             }
         });
     }
@@ -45,9 +65,11 @@ impl Ctx {
         }
     }
 
-    /// Says the session ended with `message`, and shows the login.
+    /// Says the session ended with `message`, and shows the login. The
+    /// mods are hidden right away, even if the server can't be reached.
     fn logged_out(self, message: &str) {
         self.error.set(Some(message.into()));
+        self.session.set(None);
         self.reload_session();
     }
 }
@@ -220,30 +242,52 @@ fn Manager() -> impl IntoView {
     let stale = RwSignal::new(false);
     let busy = RwSignal::new(false);
 
-    // Fetches the game's state, and the mods unless `status_only`. Without
-    // the game's folder there are no mods to list; the status bar says why.
-    let fetch = move |status_only: bool| async move {
+    // The number of the latest fetch. An older one that finishes later
+    // doesn't overwrite what a newer one found.
+    let latest = StoredValue::new(0u64);
+    // Fetches the game's state and the mods. Without the game's folder
+    // there are no mods to list; the status bar says why.
+    let fetch = move || async move {
+        let n = latest.get_value() + 1;
+        latest.set_value(n);
+        // Also false once the Manager is gone, e.g. after a logout.
+        let current = move || latest.try_get_value() == Some(n);
         let s = api::get_json::<Status>("/api/status").await?;
+        if !current() {
+            return Ok(());
+        }
         let no_game = s.game_dir.is_none();
         status.set(Some(s));
-        if !status_only && !no_game {
-            mods.set(Some(api::get_json::<Vec<ModInfo>>("/api/mods").await?));
+        if !no_game {
+            let m = api::get_json::<Vec<ModInfo>>("/api/mods").await?;
+            // Unchanged, the cards aren't drawn again.
+            if current() && mods.with_untracked(|old| old.as_ref() != Some(&m)) {
+                mods.set(Some(m));
+            }
         }
         Ok::<(), Failure>(())
     };
     // Fetches both again, and shows what went wrong.
     let load = move || async move {
-        if let Err(f) = fetch(false).await {
+        if let Err(f) = fetch().await {
             ctx.report(f);
         }
     };
     spawn_local(load());
-    // The game may start or stop at any time. Until the mods have loaded
-    // once (the first fetch may have failed), the poll fetches them too.
+    // The game may start or stop, and the mods may be changed from another
+    // device or on the PC, at any time. A tick is skipped while the last
+    // poll or a change is still under way.
+    let polling = StoredValue::new(false);
     let poll = set_interval_with_handle(
         move || {
+            if polling.get_value() || busy.get_untracked() {
+                return;
+            }
+            polling.set_value(true);
             spawn_local(async move {
-                match fetch(mods.get_untracked().is_some()).await {
+                let result = fetch().await;
+                polling.try_set_value(false);
+                match result {
                     Ok(()) => stale.set(false),
                     // The user most likely hasn't just changed anything.
                     Err(f) if f.status == 401 => {
