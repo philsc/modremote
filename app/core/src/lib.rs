@@ -4,6 +4,18 @@ use serde::{Deserialize, Serialize};
 
 /// The fewest digits a PIN may have.
 pub const MIN_PIN_LEN: usize = 4;
+/// The most digits a PIN may have.
+pub const MAX_PIN_LEN: usize = 32;
+/// The longest mod id accepted, well within Windows' path limit once it is
+/// a folder name under the game's folder.
+pub const MAX_MOD_ID_LEN: usize = 64;
+
+/// Names Windows reserves for devices, which can't be folder names there.
+/// Mod ids have no dots, so `con.txt` and the like can't occur.
+const WINDOWS_RESERVED: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
 
 /// One mod folder, enabled or not.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,17 +89,21 @@ pub struct ApiError {
     pub conflicts: Vec<String>,
 }
 
-/// Whether `pin` is acceptable as a new PIN: only digits, at least
-/// [`MIN_PIN_LEN`] of them.
+/// Whether `pin` is acceptable as a new PIN: only digits,
+/// [`MIN_PIN_LEN`] to [`MAX_PIN_LEN`] of them.
 pub fn valid_pin(pin: &str) -> bool {
-    pin.len() >= MIN_PIN_LEN && pin.len() <= 32 && pin.bytes().all(|b| b.is_ascii_digit())
+    (MIN_PIN_LEN..=MAX_PIN_LEN).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether `id` is a valid EML mod id: lowercase letters, digits, `-` and
-/// `_`, starting with a letter.
+/// `_`, starting with a letter. The server makes it a folder name, so it
+/// also mustn't be longer than [`MAX_MOD_ID_LEN`] or a name Windows
+/// reserves, like `con` or `nul`.
 pub fn valid_mod_id(id: &str) -> bool {
     let mut bytes = id.bytes();
-    matches!(bytes.next(), Some(b'a'..=b'z'))
+    id.len() <= MAX_MOD_ID_LEN
+        && !WINDOWS_RESERVED.contains(&id)
+        && matches!(bytes.next(), Some(b'a'..=b'z'))
         && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
@@ -108,11 +124,24 @@ mod tests {
     }
 
     #[test]
+    fn mod_ids_are_valid_folder_names_on_windows() {
+        for id in ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"] {
+            assert!(!valid_mod_id(id), "{id}");
+        }
+        assert!(valid_mod_id("console"));
+        assert!(valid_mod_id("com10"));
+        assert!(valid_mod_id("nul-mod"));
+        assert!(valid_mod_id(&"a".repeat(MAX_MOD_ID_LEN)));
+        assert!(!valid_mod_id(&"a".repeat(MAX_MOD_ID_LEN + 1)));
+    }
+
+    #[test]
     fn pins() {
         assert!(valid_pin("1234"));
         assert!(!valid_pin("123"));
         assert!(!valid_pin("12a4"));
-        assert!(!valid_pin(&"1".repeat(33)));
+        assert!(valid_pin(&"1".repeat(MAX_PIN_LEN)));
+        assert!(!valid_pin(&"1".repeat(MAX_PIN_LEN + 1)));
     }
 
     #[test]
