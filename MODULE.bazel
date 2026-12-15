@@ -1,0 +1,103 @@
+module(
+    name = "modremote",
+    version = "0.0.0",
+)
+
+bazel_dep(name = "bazel_lib", version = "3.7.2")
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "llvm", version = "0.8.24")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "rules_rust", version = "0.74.0")
+
+# The crate extension materializes the host's cargo and rustc (~800MB) on
+# every fresh output base unless MODULE.bazel.lock keeps its result. The
+# second patch keeps the exec root out of C objects that build scripts
+# compile, so they don't differ from one sandbox to the next.
+single_version_override(
+    module_name = "rules_rust",
+    patch_strip = 1,
+    patches = [
+        "//third_party/rules_rust:0001-Keep-the-crate-extension-in-the-lockfile.patch",
+        "//third_party/rules_rust:0002-Keep-the-exec-root-out-of-C-objects-from-build-scripts.patch",
+    ],
+)
+
+# A hermetic C/C++ toolchain, which rules_rust also links with. It targets
+# Linux, Windows (MinGW) and WebAssembly from a Linux host, which is how the
+# Windows build of the server is cross-compiled.
+llvm_toolchain = use_extension("@llvm//extensions:toolchain.bzl", "toolchain")
+llvm_toolchain.exec(
+    arch = "x86_64",
+    os = "linux",
+)
+llvm_toolchain.target(
+    arch = "x86_64",
+    os = "linux",
+)
+llvm_toolchain.target(
+    arch = "x86_64",
+    os = "windows",
+)
+llvm_toolchain.target(
+    arch = "wasm32",
+    os = "none",
+)
+use_repo(llvm_toolchain, "llvm_toolchains")
+
+register_toolchains("@llvm_toolchains//:all")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    # The web UI is compiled to WebAssembly, and the server for Windows too.
+    extra_target_triples = [
+        "wasm32-unknown-unknown",
+        "x86_64-pc-windows-gnullvm",
+    ],
+    # rules_rust 0.74.0 predates 1.98.1 and has no hashes for it. Get more from
+    # https://static.rust-lang.org/dist/<archive>.sha256.
+    sha256s = {
+        "cargo-1.98.1-x86_64-unknown-linux-gnu.tar.xz": "ea1de9f9e23107d97ee2b41a72c552f34064a593da503789218387aee59f3ba4",
+        "clippy-1.98.1-x86_64-unknown-linux-gnu.tar.xz": "e167f333be24e1d5eea56ea563c7def0aa0bd613f5ce3445976c93b0288799d1",
+        "llvm-tools-1.98.1-x86_64-unknown-linux-gnu.tar.xz": "56d58ca2dfa848359ab23c872791509c6f592448d2f6c146ed530ec50ee45371",
+        "rust-std-1.98.1-wasm32-unknown-unknown.tar.xz": "cf1fcf68880d8b2b90128cede7416cfb82ad3584357ce9fb668f2b6244c26e55",
+        "rust-std-1.98.1-x86_64-pc-windows-gnullvm.tar.xz": "d5fba4307c71bd322fd6e21a3b73d954653c30eab884bb3c24be2c93cd4728e7",
+        "rust-std-1.98.1-x86_64-unknown-linux-gnu.tar.xz": "fa3ff450172a16c026944030230c5069947af93c728d9179971d44e5e0cfb561",
+        "rustc-1.98.1-x86_64-unknown-linux-gnu.tar.xz": "e974f036b28565f37c0f3bd92ddefa809bee16c04f9dcf07b9ed96e05aaaf7c4",
+        "rustfmt-1.98.1-x86_64-unknown-linux-gnu.tar.xz": "b29a1addcbf2aa8f5785075605700e63cbe131b08c8334b50c09cfca8bbc51dc",
+    },
+    versions = ["1.98.1"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+# Third-party crates come from the Cargo workspace so that cargo and
+# rust-analyzer see the same dependencies as Bazel. After editing a
+# Cargo.toml, run:
+#   bazel run @rules_rust//tools/upstream_wrapper:cargo -- update --workspace --manifest-path=$PWD/Cargo.toml
+#   CARGO_BAZEL_REPIN=1 bazel mod tidy
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    lockfile = "//:cargo-bazel-lock.json",
+    manifests = [
+        "//:Cargo.toml",
+        "//app/core:Cargo.toml",
+    ],
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-gnullvm",
+        "wasm32-unknown-unknown",
+    ],
+)
+
+# rules_rust's own config_settings don't include the gnullvm triple, so the
+# crates select() on ones in //tools/platforms instead.
+crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+    repositories = ["crates"],
+)
+use_repo(crate, "crates")
