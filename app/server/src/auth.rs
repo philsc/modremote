@@ -129,8 +129,8 @@ impl Auth {
 
     /// Returns a new session's token if `pin` is right. Wrong PINs lock
     /// everyone out for a while, except `local` logins, from the PC itself,
-    /// which can reset the PIN anyway; the right PIN from there also ends
-    /// the lockout.
+    /// which can reset the PIN anyway. So wrong PINs from there don't count
+    /// toward a lockout, and the right one ends it.
     pub fn login(&self, pin: &str, local: bool) -> Result<String, LoginError> {
         let mut state = self.lock();
         if state.stored.pin_hash.is_empty() {
@@ -146,6 +146,9 @@ impl Auth {
             }
         }
         if hash_pin(&state.stored.pin_salt, pin) != state.stored.pin_hash {
+            if local {
+                return Err(LoginError::WrongPin);
+            }
             state.failures += 1;
             if state.failures >= MAX_FAILURES {
                 state.failures = 0;
@@ -340,6 +343,17 @@ mod tests {
         assert_eq!(auth.login("0000", true), Err(LoginError::WrongPin));
         assert!(auth.login("1234", true).is_ok());
         // That ends the lockout for everyone.
+        assert!(auth.login_remote("1234").is_ok());
+    }
+
+    #[test]
+    fn wrong_pins_from_the_pc_dont_lock_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::load(tmp.path().join("c.json")).unwrap();
+        auth.set_pin("1234").unwrap();
+        for _ in 0..MAX_FAILURES * 3 {
+            assert_eq!(auth.login("0000", true), Err(LoginError::WrongPin));
+        }
         assert!(auth.login_remote("1234").is_ok());
     }
 

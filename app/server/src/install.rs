@@ -31,9 +31,10 @@ impl From<anyhow::Error> for InstallError {
 }
 
 /// Installs every mod in the zip: each folder with a `mod.json`, at any
-/// depth. A mod that is already installed is refused unless `replace`, in
-/// which case its old copy is moved to `mods-backup/` and the new one takes
-/// its place, enabled or not as the old one was.
+/// depth. A mod that is already installed, in any folder, is refused unless
+/// `replace`, in which case its old copies are moved to `mods-backup/` and
+/// the new one takes their place, enabled unless every old copy was
+/// disabled.
 ///
 /// The zip is extracted into [`Game::staging_dir`], which this empties
 /// first, so installs must not run at the same time.
@@ -100,17 +101,16 @@ fn install_from(
         mods.push((manifest.id, dir));
     }
 
-    let existing: Vec<_> = mods
-        .iter()
-        .filter_map(|(id, _)| {
-            game.locate(id)
-                .ok()
-                .map(|(path, enabled)| (id.clone(), path, enabled))
-        })
-        .collect();
+    let mut existing = Vec::new();
+    for (id, _) in &mods {
+        let copies = game.copies_of(id)?;
+        if !copies.is_empty() {
+            existing.push((id.clone(), copies));
+        }
+    }
     if !existing.is_empty() && !replace {
         return Err(InstallError::Conflicts(
-            existing.into_iter().map(|(id, ..)| id).collect(),
+            existing.into_iter().map(|(id, _)| id).collect(),
         ));
     }
 
@@ -119,26 +119,72 @@ fn install_from(
         replaced: Vec::new(),
     };
     for (id, dir) in mods {
-        let old = existing.iter().find(|(old_id, ..)| *old_id == id);
-        let target_dir = match old {
-            Some((_, _, false)) => game.disabled_dir(),
-            _ => game.enabled_dir(),
+        let old = existing
+            .iter()
+            .find(|(old_id, _)| *old_id == id)
+            .map_or(&[][..], |(_, copies)| copies.as_slice());
+        let target_dir = if !old.is_empty() && old.iter().all(|(_, enabled)| !enabled) {
+            game.disabled_dir()
+        } else {
+            game.enabled_dir()
         };
-        if let Some((_, old_path, _)) = old {
-            back_up(game, &id, old_path)?;
+        let target = target_dir.join(&id);
+        // The old copies and where they went.
+        let mut moved = Vec::new();
+        let step = (|| {
+            for (path, _) in old {
+                moved.push((path.clone(), back_up(game, &id, path)?));
+            }
+            fs::create_dir_all(&target_dir)
+                .with_context(|| format!("creating {}", target_dir.display()))?;
+            fs::rename(&dir, &target)
+                .with_context(|| format!("moving the new mod to {}", target.display()))
+        })();
+        if let Err(e) = step {
+            return Err(failed(e, &id, &moved, &result.installed).into());
+        }
+        if !old.is_empty() {
             result.replaced.push(id.clone());
         }
-        let target = target_dir.join(&id);
-        fs::create_dir_all(&target_dir)
-            .with_context(|| format!("creating {}", target_dir.display()))?;
-        fs::rename(&dir, &target)
-            .with_context(|| format!("moving the new mod to {}", target.display()))?;
         result.installed.push(id);
     }
     Ok(result)
 }
 
-fn back_up(game: &Game, id: &str, path: &Path) -> Result<()> {
+/// Puts back the old copies of `id` that were `moved` away before its new
+/// copy couldn't be installed, and says in `e` what state that left.
+fn failed(
+    e: anyhow::Error,
+    id: &str,
+    moved: &[(PathBuf, PathBuf)],
+    installed: &[String],
+) -> anyhow::Error {
+    let mut msg = format!("{e:#}");
+    let mut stranded = Vec::new();
+    for (path, backup) in moved {
+        if fs::rename(backup, path).is_err() {
+            stranded.push(backup.display().to_string());
+        }
+    }
+    if !stranded.is_empty() {
+        msg.push_str(&format!(
+            ". The old copy of {id} is in {}",
+            stranded.join(" and ")
+        ));
+    } else if !moved.is_empty() {
+        msg.push_str(&format!(". The old copy of {id} was put back"));
+    }
+    if !installed.is_empty() {
+        msg.push_str(&format!(
+            ". {} from the same zip were installed",
+            installed.join(", ")
+        ));
+    }
+    anyhow::anyhow!(msg)
+}
+
+/// Moves `path` into `mods-backup/` and returns where it went.
+fn back_up(game: &Game, id: &str, path: &Path) -> Result<PathBuf> {
     let backups = game.backup_dir();
     fs::create_dir_all(&backups).with_context(|| format!("creating {}", backups.display()))?;
     let secs = SystemTime::now()
@@ -151,7 +197,8 @@ fn back_up(game: &Game, id: &str, path: &Path) -> Result<()> {
         to = backups.join(format!("{id}-{secs}-{n}"));
         n += 1;
     }
-    fs::rename(path, &to).with_context(|| format!("moving the old copy to {}", to.display()))
+    fs::rename(path, &to).with_context(|| format!("moving the old copy to {}", to.display()))?;
+    Ok(to)
 }
 
 /// Extracts `zip` into `dest`, refusing entries that would land outside it,
@@ -349,6 +396,46 @@ mod tests {
                 .unwrap()
                 .contains("1.0.0")
         );
+    }
+
+    #[test]
+    fn finds_a_conflict_in_a_folder_not_named_after_the_id() {
+        let (_tmp, game) = game();
+        let old = game.enabled_dir().join("Better-Bags-12-1-0");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("mod.json"), manifest("better_bags", "1.0.0")).unwrap();
+
+        let v2 = || zip_of(&[("mod.json", &manifest("better_bags", "2.0.0"))]);
+        match install_zip(&game, v2(), false) {
+            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["better_bags"]),
+            r => panic!("{r:?}"),
+        }
+        let r = install_zip(&game, v2(), true).unwrap();
+        assert_eq!(r.replaced, ["better_bags"]);
+        let mods = game.list().unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].folder, "better_bags");
+        assert_eq!(mods[0].version.as_deref(), Some("2.0.0"));
+        assert!(mods[0].enabled);
+    }
+
+    #[test]
+    fn puts_the_old_copy_back_when_the_new_one_cant_move_in() {
+        let (_tmp, game) = game();
+        let old = game.disabled_dir().join("Old-Bags");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("mod.json"), manifest("bags", "1.0.0")).unwrap();
+        // A file where the new copy should go makes its move fail.
+        fs::write(game.disabled_dir().join("bags"), "in the way").unwrap();
+
+        let e = other(install_zip(
+            &game,
+            zip_of(&[("mod.json", &manifest("bags", "2.0.0"))]),
+            true,
+        ));
+        assert!(e.contains("was put back"), "{e}");
+        assert!(old.join("mod.json").is_file());
+        assert_eq!(fs::read_dir(game.backup_dir()).unwrap().count(), 0);
     }
 
     #[test]

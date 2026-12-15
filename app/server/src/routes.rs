@@ -341,7 +341,12 @@ async fn upload(
     Query(query): Query<UploadQuery>,
     mut form: Multipart,
 ) -> ApiResult<Json<InstallResult>> {
+    use tokio::io::AsyncWriteExt as _;
+
     require_login(&state, &headers)?;
+    // Fails fast instead of after the whole upload. The check under the
+    // lock below is the one that counts.
+    require_stopped(&state).await?;
     let bad = |e: String| AppError::new(StatusCode::BAD_REQUEST, e);
 
     let mut zip = None;
@@ -349,11 +354,13 @@ async fn upload(
         if field.name() != Some("file") {
             continue;
         }
-        let mut file = tempfile::tempfile().map_err(anyhow::Error::from)?;
+        let file = tempfile::tempfile().map_err(anyhow::Error::from)?;
+        let mut file = tokio::fs::File::from_std(file);
         while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.body_text()))? {
-            std::io::Write::write_all(&mut file, &chunk).map_err(anyhow::Error::from)?;
+            file.write_all(&chunk).await.map_err(anyhow::Error::from)?;
         }
-        zip = Some(file);
+        file.flush().await.map_err(anyhow::Error::from)?;
+        zip = Some(file.into_std().await);
     }
     let mut zip = zip.ok_or_else(|| bad("the form has no file".into()))?;
     std::io::Seek::rewind(&mut zip).map_err(anyhow::Error::from)?;

@@ -98,6 +98,22 @@ impl Game {
         bail!("there is no mod {folder:?}")
     }
 
+    /// Every installed copy of the mod `id`, enabled ones first: the
+    /// folders whose `mod.json` has that id, whatever they are named, and
+    /// the folder named after it, whatever its `mod.json` says.
+    pub fn copies_of(&self, id: &str) -> Result<Vec<(PathBuf, bool)>> {
+        let mut copies = Vec::new();
+        for (dir, enabled) in [(self.enabled_dir(), true), (self.disabled_dir(), false)] {
+            for folder in subdirs(&dir)? {
+                let path = dir.join(&folder);
+                if folder == id || Manifest::read(&path).is_ok_and(|m| m.id == id) {
+                    copies.push((path, enabled));
+                }
+            }
+        }
+        Ok(copies)
+    }
+
     /// Moves the mod into or out of `mods/`. Nothing happens if it's
     /// already where it should be.
     pub fn set_enabled(&self, folder: &str, enable: bool) -> Result<()> {

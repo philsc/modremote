@@ -58,7 +58,9 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         }
     }
 
-    let auth = auth::Auth::load(config_file(&opts.config_dir))?;
+    let auth = auth::Auth::load(config_file(&opts.config_dir)).map_err(|e| {
+        anyhow::anyhow!("{e:#} (run with --reset-pin to start over with a new PIN)")
+    })?;
     let needs_setup = auth.needs_setup();
     let lan_url = lan_ip().map(|ip| format!("http://{}:{}", ip, opts.listen.port()));
     let state = Arc::new(routes::AppState {
