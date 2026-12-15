@@ -4,7 +4,7 @@ mod api;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use modremote_core::{MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin};
+use modremote_core::{MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin};
 use wasm_bindgen::prelude::*;
 
 use crate::api::Failure;
@@ -63,7 +63,7 @@ fn App() -> impl IntoView {
                 <h2>"Set a PIN first"</h2>
                 <p>
                     "No PIN is set yet. On the gaming PC, open "
-                    <code>"http://localhost:8787"</code>
+                    <code>{local_url()}</code>
                     " to choose one, then come back here."
                 </p>
             </section>
@@ -113,7 +113,7 @@ fn Setup(lan_url: Option<String>) -> impl IntoView {
         let (p, a) = (pin.get(), again.get());
         if !valid_pin(&p) {
             ctx.error.set(Some(format!(
-                "The PIN must be at least {MIN_PIN_LEN} digits."
+                "The PIN must be {MIN_PIN_LEN} to {MAX_PIN_LEN} digits."
             )));
             return;
         }
@@ -132,7 +132,7 @@ fn Setup(lan_url: Option<String>) -> impl IntoView {
     view! {
         <form class="card" on:submit=submit>
             <h2>"Choose a PIN"</h2>
-            <p>"Your phone will ask for it once. Use digits only, at least " {MIN_PIN_LEN} "."</p>
+            <p>"Your phone will ask for it once. Use digits only, " {MIN_PIN_LEN} " to " {MAX_PIN_LEN} " of them."</p>
             <PinInput value=pin label="PIN" autocomplete="new-password" />
             <PinInput value=again label="PIN again" autocomplete="new-password" />
             <button type="submit" class="primary">"Set PIN"</button>
@@ -200,9 +200,11 @@ fn Manager() -> impl IntoView {
     let mods = RwSignal::new(None::<Vec<ModInfo>>);
     let busy = RwSignal::new(false);
 
-    // Fetches the game's state and the mods again.
+    // Fetches the game's state and the mods again. Without the game's
+    // folder there are no mods to list; the status bar says why.
     let load = move || async move {
         match api::get_json::<Status>("/api/status").await {
+            Ok(s) if s.game_dir.is_none() => return status.set(Some(s)),
             Ok(s) => status.set(Some(s)),
             Err(f) => return ctx.report(f),
         }
@@ -231,7 +233,8 @@ fn Manager() -> impl IntoView {
     });
 
     let running = move || status.get().is_some_and(|s| s.game_running);
-    let locked = move || busy.get() || running();
+    let no_game = move || status.get().is_some_and(|s| s.game_dir.is_none());
+    let locked = move || busy.get() || running() || no_game();
 
     // Runs a change, then shows the mods as they are now.
     let change = move |fut: Action| {
@@ -265,37 +268,39 @@ fn Manager() -> impl IntoView {
     view! {
         {move || status.get().map(|s| view! { <StatusBar status=s /> })}
 
-        <section class="upload">
-            <input
-                type="file"
-                id="zip"
-                accept=".zip,application/zip"
-                node_ref=file_input
-                on:change=on_file
-                prop:disabled=locked
-            />
-            <label for="zip" class="button primary" class:disabled=locked>
-                {move || if busy.get() { "Working…" } else { "Upload a mod zip" }}
-            </label>
-            <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
-        </section>
+        <Show when=move || !no_game()>
+            <section class="upload">
+                <input
+                    type="file"
+                    id="zip"
+                    accept=".zip,application/zip"
+                    node_ref=file_input
+                    on:change=on_file
+                    prop:disabled=locked
+                />
+                <label for="zip" class="button primary" class:disabled=locked>
+                    {move || if busy.get() { "Working…" } else { "Upload a mod zip" }}
+                </label>
+                <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
+            </section>
 
-        {move || match mods.get() {
-            None => view! { <p class="muted">"Loading…"</p> }.into_any(),
-            Some(list) if list.is_empty() => view! {
-                <p class="muted empty">"No mods installed yet."</p>
-            }
-            .into_any(),
-            Some(list) => view! {
-                <ul class="mods">
-                    {list
-                        .into_iter()
-                        .map(|m| view! { <ModCard m=m locked=Signal::derive(locked) change=change /> })
-                        .collect_view()}
-                </ul>
-            }
-            .into_any(),
-        }}
+            {move || match mods.get() {
+                None => view! { <p class="muted">"Loading…"</p> }.into_any(),
+                Some(list) if list.is_empty() => view! {
+                    <p class="muted empty">"No mods installed yet."</p>
+                }
+                .into_any(),
+                Some(list) => view! {
+                    <ul class="mods">
+                        {list
+                            .into_iter()
+                            .map(|m| view! { <ModCard m=m locked=Signal::derive(locked) change=change /> })
+                            .collect_view()}
+                    </ul>
+                }
+                .into_any(),
+            }}
+        </Show>
     }
 }
 
@@ -396,6 +401,16 @@ fn StatusBar(status: Status) -> impl IntoView {
             {game}
             {eml}
         </ul>
+    }
+}
+
+/// The page's address on the PC itself, with the port it was opened on.
+fn local_url() -> String {
+    let port = window().location().port().unwrap_or_default();
+    if port.is_empty() {
+        "http://localhost".into()
+    } else {
+        format!("http://localhost:{port}")
     }
 }
 
