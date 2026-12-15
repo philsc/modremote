@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use rand::RngCore as _;
@@ -38,11 +38,16 @@ pub struct Auth {
 
 struct State {
     stored: Stored,
+    /// The file's modification time and size when `stored` was last read
+    /// from it or written to it, or `None` if there was no file.
+    seen: Option<Stamp>,
     failures: u32,
     /// Lockouts since the last right PIN.
     lockouts: u32,
     locked_until: Option<Instant>,
 }
+
+type Stamp = (SystemTime, u64);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoginError {
@@ -54,19 +59,17 @@ pub enum LoginError {
 
 impl Auth {
     /// Loads the PIN and sessions from `path`, a JSON file, which needn't
-    /// exist yet.
+    /// exist yet. When the file changes later, e.g. through `--reset-pin`,
+    /// it is read again.
     pub fn load(path: impl Into<PathBuf>) -> Result<Auth> {
         let path = path.into();
-        let stored = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("parsing {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
+        let seen = stamp(&path);
+        let stored = read(&path)?;
         Ok(Auth {
             path,
             state: Mutex::new(State {
                 stored,
+                seen,
                 failures: 0,
                 lockouts: 0,
                 locked_until: None,
@@ -74,14 +77,37 @@ impl Auth {
         })
     }
 
+    /// Locks the state, after reading the file again if it changed since
+    /// this server last read or wrote it. If it no longer parses, the
+    /// state in memory is kept, and the next save writes it back.
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap();
+        let now = stamp(&self.path);
+        if now != state.seen {
+            match read(&self.path) {
+                Ok(stored) => state.stored = stored,
+                Err(e) => crate::log::info(format!("keeping the PIN and sessions: {e:#}")),
+            }
+            state.seen = now;
+        }
+        state
+    }
+
+    /// Writes the state to the file and remembers what the file is now.
+    fn save(&self, state: &mut State) -> Result<()> {
+        save(&self.path, &state.stored)?;
+        state.seen = stamp(&self.path);
+        Ok(())
+    }
+
     pub fn needs_setup(&self) -> bool {
-        self.state.lock().unwrap().stored.pin_hash.is_empty()
+        self.lock().stored.pin_hash.is_empty()
     }
 
     /// Sets a new PIN, which logs out every device, and returns a session
     /// for the one that set it.
     pub fn set_pin(&self, pin: &str) -> Result<String> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let salt = random_hex();
         state.stored = Stored {
             pin_hash: hash_pin(&salt, pin),
@@ -89,30 +115,35 @@ impl Auth {
             sessions: Vec::new(),
         };
         let token = new_session(&mut state.stored);
-        save(&self.path, &state.stored)?;
+        self.save(&mut state)?;
         Ok(token)
     }
 
-    /// Forgets the PIN and every session, so that the next visit from the
-    /// PC sets a new one.
-    pub fn reset(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        state.stored = Stored::default();
-        save(&self.path, &state.stored)
+    /// Forgets the PIN and every session in the file at `path`, so that the
+    /// next visit from the PC sets a new one. It doesn't read the file, so
+    /// it also mends one that doesn't parse. A server running on it reads
+    /// the file again before it next uses it.
+    pub fn reset(path: &Path) -> Result<()> {
+        save(path, &Stored::default())
     }
 
-    /// Returns a new session's token if `pin` is right.
-    pub fn login(&self, pin: &str) -> Result<String, LoginError> {
-        let mut state = self.state.lock().unwrap();
+    /// Returns a new session's token if `pin` is right. Wrong PINs lock
+    /// everyone out for a while, except `local` logins, from the PC itself,
+    /// which can reset the PIN anyway; the right PIN from there also ends
+    /// the lockout.
+    pub fn login(&self, pin: &str, local: bool) -> Result<String, LoginError> {
+        let mut state = self.lock();
         if state.stored.pin_hash.is_empty() {
             return Err(LoginError::NoPin);
         }
         let now = Instant::now();
         if let Some(until) = state.locked_until {
-            if now < until {
+            if now < until && !local {
                 return Err(LoginError::Locked((until - now).as_secs() + 1));
             }
-            state.locked_until = None;
+            if now >= until {
+                state.locked_until = None;
+            }
         }
         if hash_pin(&state.stored.pin_salt, pin) != state.stored.pin_hash {
             state.failures += 1;
@@ -125,22 +156,23 @@ impl Auth {
         }
         state.failures = 0;
         state.lockouts = 0;
+        state.locked_until = None;
         let token = new_session(&mut state.stored);
         // A session that isn't saved only lasts until the server restarts.
-        let _ = save(&self.path, &state.stored);
+        let _ = self.save(&mut state);
         Ok(token)
     }
 
     pub fn check(&self, token: &str) -> bool {
         let hash = sha256_hex(token.as_bytes());
-        self.state.lock().unwrap().stored.sessions.contains(&hash)
+        self.lock().stored.sessions.contains(&hash)
     }
 
     pub fn logout(&self, token: &str) {
         let hash = sha256_hex(token.as_bytes());
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         state.stored.sessions.retain(|s| *s != hash);
-        let _ = save(&self.path, &state.stored);
+        let _ = self.save(&mut state);
     }
 }
 
@@ -158,6 +190,23 @@ fn new_session(stored: &mut Stored) -> String {
     let excess = stored.sessions.len().saturating_sub(MAX_SESSIONS);
     stored.sessions.drain(..excess);
     token
+}
+
+fn read(path: &Path) -> Result<Stored> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stored::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// What tells whether the file at `path` changed: its modification time and
+/// size, or `None` if it can't be looked at, e.g. because it doesn't exist.
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 fn save(path: &Path, stored: &Stored) -> Result<()> {
@@ -197,21 +246,27 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    impl Auth {
+        fn login_remote(&self, pin: &str) -> Result<String, LoginError> {
+            self.login(pin, false)
+        }
+    }
+
     #[test]
     fn sets_up_logs_in_and_out() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cfg/config.json");
         let auth = Auth::load(&path).unwrap();
         assert!(auth.needs_setup());
-        assert_eq!(auth.login("1234"), Err(LoginError::NoPin));
+        assert_eq!(auth.login_remote("1234"), Err(LoginError::NoPin));
 
         let first = auth.set_pin("1234").unwrap();
         assert!(!auth.needs_setup());
         assert!(auth.check(&first));
         assert!(!auth.check("nonsense"));
 
-        assert_eq!(auth.login("9999"), Err(LoginError::WrongPin));
-        let second = auth.login("1234").unwrap();
+        assert_eq!(auth.login_remote("9999"), Err(LoginError::WrongPin));
+        let second = auth.login_remote("1234").unwrap();
         assert!(auth.check(&second));
 
         // It all survives a restart.
@@ -228,8 +283,64 @@ mod tests {
         let third = auth.set_pin("5678").unwrap();
         assert!(!auth.check(&second) && auth.check(&third));
 
-        auth.reset().unwrap();
+        Auth::reset(&path).unwrap();
         assert!(auth.needs_setup() && !auth.check(&third));
+    }
+
+    #[test]
+    fn a_running_server_sees_the_pin_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let auth = Auth::load(&path).unwrap();
+        let token = auth.set_pin("1234").unwrap();
+
+        Auth::reset(&path).unwrap();
+        assert!(!auth.check(&token));
+        assert_eq!(auth.login_remote("1234"), Err(LoginError::NoPin));
+        // Nor does it write the old PIN back.
+        auth.logout(&token);
+        assert!(Auth::load(&path).unwrap().needs_setup());
+    }
+
+    #[test]
+    fn a_broken_file_can_be_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(&path, "{\"pin_sa").unwrap();
+        assert!(Auth::load(&path).is_err());
+        Auth::reset(&path).unwrap();
+        assert!(Auth::load(&path).unwrap().needs_setup());
+    }
+
+    #[test]
+    fn a_running_server_keeps_its_state_if_the_file_breaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let auth = Auth::load(&path).unwrap();
+        let token = auth.set_pin("1234").unwrap();
+        fs::write(&path, "nonsense").unwrap();
+        assert!(auth.check(&token));
+        // The next save mends it.
+        auth.login_remote("1234").unwrap();
+        assert!(Auth::load(&path).unwrap().check(&token));
+    }
+
+    #[test]
+    fn the_pc_can_log_in_during_a_lockout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::load(tmp.path().join("c.json")).unwrap();
+        auth.set_pin("1234").unwrap();
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
+        }
+        assert!(matches!(
+            auth.login_remote("1234"),
+            Err(LoginError::Locked(_))
+        ));
+        assert_eq!(auth.login("0000", true), Err(LoginError::WrongPin));
+        assert!(auth.login("1234", true).is_ok());
+        // That ends the lockout for everyone.
+        assert!(auth.login_remote("1234").is_ok());
     }
 
     #[test]
@@ -238,25 +349,29 @@ mod tests {
         let auth = Auth::load(tmp.path().join("c.json")).unwrap();
         auth.set_pin("1234").unwrap();
         for _ in 0..MAX_FAILURES {
-            assert_eq!(auth.login("0000"), Err(LoginError::WrongPin));
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
         }
-        assert!(matches!(auth.login("1234"), Err(LoginError::Locked(s)) if s > 0 && s <= 61));
+        assert!(
+            matches!(auth.login_remote("1234"), Err(LoginError::Locked(s)) if s > 0 && s <= 61)
+        );
 
         // The next lockout is twice as long.
         auth.state.lock().unwrap().locked_until = Some(Instant::now());
         for _ in 0..MAX_FAILURES {
-            assert_eq!(auth.login("0000"), Err(LoginError::WrongPin));
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
         }
-        assert!(matches!(auth.login("1234"), Err(LoginError::Locked(s)) if s > 61 && s <= 121));
+        assert!(
+            matches!(auth.login_remote("1234"), Err(LoginError::Locked(s)) if s > 61 && s <= 121)
+        );
 
         // Once the lock is over, the right PIN works again, and the next
         // lockout is back to the first's length.
         auth.state.lock().unwrap().locked_until = Some(Instant::now());
-        assert!(auth.login("1234").is_ok());
+        assert!(auth.login_remote("1234").is_ok());
         for _ in 0..MAX_FAILURES {
-            assert_eq!(auth.login("0000"), Err(LoginError::WrongPin));
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
         }
-        assert!(matches!(auth.login("1234"), Err(LoginError::Locked(s)) if s <= 61));
+        assert!(matches!(auth.login_remote("1234"), Err(LoginError::Locked(s)) if s <= 61));
     }
 
     #[test]
@@ -274,7 +389,7 @@ mod tests {
         let auth = Auth::load(tmp.path().join("c.json")).unwrap();
         let first = auth.set_pin("1234").unwrap();
         for _ in 0..MAX_SESSIONS {
-            auth.login("1234").unwrap();
+            auth.login_remote("1234").unwrap();
         }
         assert!(!auth.check(&first));
         assert_eq!(

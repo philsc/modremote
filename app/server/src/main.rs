@@ -57,7 +57,7 @@ struct Args {
     #[arg(long)]
     no_browser: bool,
     /// Forget the PIN and log out every device, then exit. The next visit
-    /// from this PC sets a new PIN.
+    /// from this PC sets a new PIN. A server that is running notices.
     #[arg(long)]
     reset_pin: bool,
 }
@@ -88,7 +88,7 @@ fn main() {
 
 fn run(args: Args, config_dir: PathBuf) -> Result<()> {
     if args.reset_pin {
-        modremote_server::auth::Auth::load(modremote_server::config_file(&config_dir))?.reset()?;
+        modremote_server::auth::Auth::reset(&modremote_server::config_file(&config_dir))?;
         log::info("the PIN is reset; open the page on this PC to set a new one");
         return Ok(());
     }

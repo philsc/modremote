@@ -228,14 +228,18 @@ async fn setup(
 
 async fn login(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    match state.auth.login(&req.pin) {
+    match state.auth.login(&req.pin, is_local(addr)) {
         Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
         Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
         Err(LoginError::Locked(secs)) => Err(AppError::new(
             StatusCode::TOO_MANY_REQUESTS,
-            format!("too many wrong PINs; try again in {}", wait_text(secs)),
+            format!(
+                "too many wrong PINs; try again in {}, or log in on the PC that runs the server",
+                wait_text(secs)
+            ),
         )),
         Err(LoginError::NoPin) => Err(AppError::new(
             StatusCode::CONFLICT,
