@@ -13,9 +13,13 @@ use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Wrong PINs in a row before logins are refused for [`LOCKOUT`].
+/// Wrong PINs in a row before logins are refused for a while.
 const MAX_FAILURES: u32 = 5;
+/// How long the first lockout lasts. Each one after it lasts twice as long
+/// as the one before, up to [`MAX_LOCKOUT`], until the right PIN is entered,
+/// so that guessing even a 4-digit PIN takes years.
 const LOCKOUT: Duration = Duration::from_secs(60);
+const MAX_LOCKOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Logged-in devices kept; the oldest are logged out beyond that.
 const MAX_SESSIONS: usize = 20;
 
@@ -35,6 +39,8 @@ pub struct Auth {
 struct State {
     stored: Stored,
     failures: u32,
+    /// Lockouts since the last right PIN.
+    lockouts: u32,
     locked_until: Option<Instant>,
 }
 
@@ -62,6 +68,7 @@ impl Auth {
             state: Mutex::new(State {
                 stored,
                 failures: 0,
+                lockouts: 0,
                 locked_until: None,
             }),
         })
@@ -111,11 +118,13 @@ impl Auth {
             state.failures += 1;
             if state.failures >= MAX_FAILURES {
                 state.failures = 0;
-                state.locked_until = Some(now + LOCKOUT);
+                state.locked_until = Some(now + lockout(state.lockouts));
+                state.lockouts += 1;
             }
             return Err(LoginError::WrongPin);
         }
         state.failures = 0;
+        state.lockouts = 0;
         let token = new_session(&mut state.stored);
         // A session that isn't saved only lasts until the server restarts.
         let _ = save(&self.path, &state.stored);
@@ -133,6 +142,14 @@ impl Auth {
         state.stored.sessions.retain(|s| *s != hash);
         let _ = save(&self.path, &state.stored);
     }
+}
+
+/// How long logins are refused after `earlier` lockouts since the last
+/// right PIN.
+fn lockout(earlier: u32) -> Duration {
+    LOCKOUT
+        .checked_mul(1 << earlier.min(31))
+        .map_or(MAX_LOCKOUT, |d| d.min(MAX_LOCKOUT))
 }
 
 fn new_session(stored: &mut Stored) -> String {
@@ -224,9 +241,31 @@ mod tests {
             assert_eq!(auth.login("0000"), Err(LoginError::WrongPin));
         }
         assert!(matches!(auth.login("1234"), Err(LoginError::Locked(s)) if s > 0 && s <= 61));
-        // Once the lock is over, the right PIN works again.
+
+        // The next lockout is twice as long.
+        auth.state.lock().unwrap().locked_until = Some(Instant::now());
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(auth.login("0000"), Err(LoginError::WrongPin));
+        }
+        assert!(matches!(auth.login("1234"), Err(LoginError::Locked(s)) if s > 61 && s <= 121));
+
+        // Once the lock is over, the right PIN works again, and the next
+        // lockout is back to the first's length.
         auth.state.lock().unwrap().locked_until = Some(Instant::now());
         assert!(auth.login("1234").is_ok());
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(auth.login("0000"), Err(LoginError::WrongPin));
+        }
+        assert!(matches!(auth.login("1234"), Err(LoginError::Locked(s)) if s <= 61));
+    }
+
+    #[test]
+    fn lockouts_double_up_to_a_day() {
+        assert_eq!(lockout(0), LOCKOUT);
+        assert_eq!(lockout(1), 2 * LOCKOUT);
+        assert_eq!(lockout(10), 1024 * LOCKOUT);
+        assert_eq!(lockout(11), MAX_LOCKOUT);
+        assert_eq!(lockout(u32::MAX), MAX_LOCKOUT);
     }
 
     #[test]

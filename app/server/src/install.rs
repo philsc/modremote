@@ -34,21 +34,49 @@ impl From<anyhow::Error> for InstallError {
 /// depth. A mod that is already installed is refused unless `replace`, in
 /// which case its old copy is moved to `mods-backup/` and the new one takes
 /// its place, enabled or not as the old one was.
+///
+/// The zip is extracted into [`Game::staging_dir`], which this empties
+/// first, so installs must not run at the same time.
 pub fn install_zip(
     game: &Game,
     zip: impl Read + Seek,
     replace: bool,
 ) -> Result<InstallResult, InstallError> {
-    // Extracting next to the mods keeps the final moves on one filesystem,
-    // where they are renames.
     fs::create_dir_all(game.enabled_dir()).context("creating the mods folder")?;
+    // Extracting into the game's folder keeps the final moves on one
+    // filesystem, where they are renames, and out of mods/, which EML loads
+    // in full. Anything already there was left by an install that didn't
+    // finish, e.g. because the server was killed.
+    let staging_root = game.staging_dir();
+    match fs::remove_dir_all(&staging_root) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(anyhow::Error::from(e)
+                .context(format!("removing {}", staging_root.display()))
+                .into());
+        }
+        _ => {}
+    }
+    fs::create_dir_all(&staging_root)
+        .with_context(|| format!("creating {}", staging_root.display()))?;
     let staging = tempfile::Builder::new()
-        .prefix(".upload-")
-        .tempdir_in(game.enabled_dir())
+        .prefix("upload-")
+        .tempdir_in(&staging_root)
         .context("creating a folder to extract into")?;
-    extract(zip, staging.path())?;
+    let result = install_from(game, zip, replace, staging.path());
+    drop(staging);
+    let _ = fs::remove_dir(&staging_root);
+    result
+}
 
-    let found = find_mods(staging.path())?;
+fn install_from(
+    game: &Game,
+    zip: impl Read + Seek,
+    replace: bool,
+    staging: &Path,
+) -> Result<InstallResult, InstallError> {
+    extract(zip, staging)?;
+
+    let found = find_mods(staging)?;
     if found.is_empty() {
         return Err(anyhow::anyhow!(
             "the zip has no mod.json in it, so it isn't an EML mod (Shroudtopia mods and EML itself can't be installed here)"
@@ -237,6 +265,21 @@ mod tests {
         assert!(game.enabled_dir().join("bags/src/mod.lua").is_file());
         // The staging folder is gone.
         assert_eq!(fs::read_dir(game.enabled_dir()).unwrap().count(), 1);
+        assert!(!game.staging_dir().exists());
+    }
+
+    #[test]
+    fn removes_what_an_unfinished_install_left() {
+        let (_tmp, game) = game();
+        let stale = game.staging_dir().join("upload-old");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("mod.json"), manifest("stale", "1")).unwrap();
+        let zip = zip_of(&[("mod.json", &manifest("bags", "1.0.0"))]);
+        assert_eq!(install_zip(&game, zip, false).unwrap().installed, ["bags"]);
+        assert!(!game.staging_dir().exists());
+        let mods = game.list().unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].folder, "bags");
     }
 
     #[test]

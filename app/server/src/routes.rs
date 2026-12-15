@@ -3,12 +3,16 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header, uri::Authority};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use modremote_core::{ApiError, InstallResult, ModInfo, PinRequest, Session, Status, valid_pin};
+use modremote_core::{
+    ApiError, InstallResult, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status,
+    valid_pin,
+};
 use serde::Deserialize;
 
 use crate::auth::{Auth, LoginError};
@@ -68,7 +72,36 @@ pub fn router(state: Arc<AppState>) -> Router {
             }),
         );
     }
-    router.with_state(state)
+    router
+        .with_state(state)
+        .layer(middleware::from_fn(check_host))
+}
+
+/// Refuses requests for any host but `localhost` or an IP address, which
+/// is how the page is opened. Otherwise a web page the user visits could
+/// point its own name at 127.0.0.1 (DNS rebinding) and send requests that
+/// look as if they came from the PC, e.g. to set the PIN.
+async fn check_host(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<Authority>().ok())
+        .or_else(|| req.uri().authority().cloned());
+    if host.is_some_and(|h| host_allowed(h.host())) {
+        next.run(req).await
+    } else {
+        AppError::new(
+            StatusCode::FORBIDDEN,
+            "open the page by the PC's IP address or as localhost",
+        )
+        .into_response()
+    }
+}
+
+fn host_allowed(host: &str) -> bool {
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || ip.parse::<std::net::IpAddr>().is_ok()
 }
 
 pub struct AppError(StatusCode, ApiError);
@@ -186,7 +219,7 @@ async fn setup(
     if !valid_pin(&req.pin) {
         return Err(AppError::new(
             StatusCode::BAD_REQUEST,
-            "the PIN must be 4 to 32 digits",
+            format!("the PIN must be {MIN_PIN_LEN} to {MAX_PIN_LEN} digits"),
         ));
     }
     let token = state.auth.set_pin(&req.pin)?;
@@ -202,12 +235,21 @@ async fn login(
         Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
         Err(LoginError::Locked(secs)) => Err(AppError::new(
             StatusCode::TOO_MANY_REQUESTS,
-            format!("too many wrong PINs; try again in {secs} seconds"),
+            format!("too many wrong PINs; try again in {}", wait_text(secs)),
         )),
         Err(LoginError::NoPin) => Err(AppError::new(
             StatusCode::CONFLICT,
             "no PIN is set yet; open the page on the PC that runs the server to set one",
         )),
+    }
+}
+
+/// `secs` in words, rounded up to the unit that suits it.
+fn wait_text(secs: u64) -> String {
+    match secs {
+        0..120 => format!("{secs} seconds"),
+        120..7200 => format!("{} minutes", secs.div_ceil(60)),
+        _ => format!("{} hours", secs.div_ceil(3600)),
     }
 }
 
@@ -376,6 +418,16 @@ mod tests {
     impl Harness {
         /// Sends a request from `from`, with `cookie` if given.
         async fn send(&self, from: [u8; 4], req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+            let mut req = req;
+            if !req.headers().contains_key(header::HOST) {
+                let host = if from == LOCAL {
+                    "localhost:8787"
+                } else {
+                    "192.168.1.2:8787"
+                };
+                req.headers_mut()
+                    .insert(header::HOST, HeaderValue::from_static(host));
+            }
             let app =
                 router(self.state.clone()).layer(MockConnectInfo(SocketAddr::from((from, 50000))));
             let resp = app.oneshot(req).await.unwrap();
@@ -495,6 +547,45 @@ mod tests {
             .send(LOCAL, json_post("/api/setup", r#"{"pin":"9999"}"#))
             .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn refuses_other_hosts() {
+        let h = harness(|| false);
+        // A page whose name was pointed at 127.0.0.1 can't set the PIN.
+        for host in [
+            "evil.example:8787",
+            "evil.example",
+            "localhost.evil.example:8787",
+        ] {
+            let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
+        }
+        assert!(h.state.auth.needs_setup());
+
+        for host in [
+            "localhost:8787",
+            "LOCALHOST",
+            "127.0.0.1:8787",
+            "[::1]:8787",
+            "192.168.1.2",
+        ] {
+            let mut req = Request::get("/api/session").body(Body::empty()).unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::OK, "{host}");
+        }
+    }
+
+    #[test]
+    fn says_how_long_to_wait() {
+        assert_eq!(wait_text(61), "61 seconds");
+        assert_eq!(wait_text(121), "3 minutes");
+        assert_eq!(wait_text(86400), "24 hours");
     }
 
     #[tokio::test]

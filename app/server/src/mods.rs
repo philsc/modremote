@@ -60,6 +60,12 @@ impl Game {
         self.root.join("mods-backup")
     }
 
+    /// Where uploads are extracted before they are moved into place: on
+    /// the same filesystem as the mods, but not in a folder EML reads.
+    pub fn staging_dir(&self) -> PathBuf {
+        self.root.join(".modremote-staging")
+    }
+
     pub fn eml_installed(&self) -> bool {
         EML_DLLS.iter().any(|dll| self.root.join(dll).is_file())
     }
@@ -120,7 +126,7 @@ impl Game {
 }
 
 /// The names of the folders in `dir`, or none if it doesn't exist. Hidden
-/// ones, like the temporary folders that installs extract to, are left out.
+/// ones are left out.
 fn subdirs(dir: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,

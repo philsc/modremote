@@ -25,8 +25,10 @@ pub fn running() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Only checks that listing the processes works: the game may well be
+    /// running on a developer's PC.
     #[test]
-    fn the_game_isnt_running_in_tests() {
-        assert!(!super::running());
+    fn checks_the_processes() {
+        let _ = super::running();
     }
 }

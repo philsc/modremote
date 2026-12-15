@@ -63,14 +63,23 @@ struct Args {
 }
 
 fn main() {
-    let args = Args::parse();
+    let args = Args::try_parse();
     let config_dir = args
-        .config_dir
-        .clone()
+        .as_ref()
+        .ok()
+        .and_then(|a| a.config_dir.clone())
         .unwrap_or_else(modremote_server::default_config_dir);
     if cfg!(windows) {
         let _ = log::to_file(&config_dir.join("server.log"));
     }
+    // The Windows build has no console, so --help, --version and mistakes in
+    // the arguments would otherwise show nowhere.
+    let args = args.unwrap_or_else(|e| {
+        if cfg!(windows) {
+            log::info(e.render());
+        }
+        e.exit()
+    });
     if let Err(e) = run(args, config_dir) {
         log::info(format!("error: {e:#}"));
         std::process::exit(1);
