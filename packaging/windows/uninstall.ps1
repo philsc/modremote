@@ -10,8 +10,15 @@ if ($running) {
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
-Remove-Item -Force (Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk") -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+Remove-Item -Force -LiteralPath (Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk") -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
+# What couldn't be removed.
+$left = @()
+# E.g. the exe is still in use, or a virus scan holds it.
+if (Test-Path -LiteralPath $dir) {
+    Write-Warning "Couldn't remove $dir. Close Mod Remote and run uninstall.ps1 again."
+    $left += "the program's folder"
+}
 $rule = "Mod Remote web page ($env:USERNAME)"
 if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) {
     $name = $rule -replace "'", "''"
@@ -19,8 +26,11 @@ if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) {
     # Declining the prompt only prints an error, so look for the rule again.
     if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) {
         Write-Warning "The firewall rule `"$rule`" is still there. Run uninstall.ps1 again to remove it."
-        Write-Host "Uninstalled, except for the firewall rule."
-        exit 1
+        $left += "the firewall rule"
     }
+}
+if ($left) {
+    Write-Host "Uninstalled, except for $($left -join ' and ')."
+    exit 1
 }
 Write-Host "Uninstalled."

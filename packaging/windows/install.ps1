@@ -20,7 +20,7 @@ $ErrorActionPreference = "Stop"
 
 if ($FindGame -and $GameDir) { throw "Give either -GameDir or -FindGame, not both." }
 
-if (-not (Test-Path $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
+if (-not (Test-Path -LiteralPath $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
 
 # The last run's options, from the Startup shortcut it made.
 $shell = New-Object -ComObject WScript.Shell
@@ -57,7 +57,7 @@ if ($running) {
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
-Copy-Item -Force $Exe $target
+Copy-Item -Force -LiteralPath $Exe -Destination $target
 # A downloaded exe carries the Mark of the Web, which Copy-Item keeps. It
 # would make Windows ask before starting the unsigned exe, also at logon,
 # where nobody may see the prompt.
