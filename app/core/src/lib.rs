@@ -12,10 +12,11 @@ pub const MAX_MOD_ID_LEN: usize = 64;
 /// The largest mod zip the server takes, in bytes.
 pub const MAX_UPLOAD_BYTES: u64 = 512 << 20;
 
-/// Names Windows reserves for devices, which can't be folder names there.
-/// The superscript `COM¹` and the like can't occur, since ids are ASCII,
-/// and mod ids have no dots, so `con.txt` and the like can't occur.
-const WINDOWS_RESERVED: &[&str] = &[
+/// Names Windows reserves for devices, which can't be folder names there,
+/// in lower case. They are reserved with any extension too (`con.txt`),
+/// but mod ids have no dots. The superscript `COM¹` and the like can't
+/// occur in ids, since they are ASCII.
+pub const WINDOWS_RESERVED: &[&str] = &[
     "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
     "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
