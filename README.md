@@ -73,7 +73,9 @@ Don't forward the port to the internet: the page uses plain HTTP.
    - copies the program to `%LOCALAPPDATA%\modremote`
    - starts it at every logon (with no window)
    - lets the program through the firewall on **private** networks, from
-     your local network only (it asks for administrator rights for this)
+     the PC's own subnet only (it asks for administrator rights for this).
+     A phone on another subnet, as with some guest or mesh Wi-Fi, can't get
+     through.
    - starts the program now
 4. A browser opens on the PC so you can choose a PIN. The page then shows the
    address to open on your phone, e.g. `http://192.168.0.29:8787`.
@@ -94,8 +96,10 @@ systemctl --user enable --now modremote
    -u modremote` shows the address to open on your phone. If it doesn't,
    the network wasn't up yet when the service started; `systemctl --user
    restart modremote` fixes that.
-2. If a firewall is on, open TCP port 8787 to your LAN. For example:
-   `sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp`.
+2. If a firewall is on, open TCP port 8787 to your local network. For
+   example, if your network is `192.168.1.x`:
+   `sudo ufw allow from 192.168.1.0/24 to any port 8787 proto tcp`.
+   `ip -4 addr` shows your network's range.
 3. The game is found in Steam's libraries, including Flatpak Steam. If it
    isn't, add `--game-dir <folder>` to `ExecStart`.
 4. Under Proton, EML needs this Steam launch option for Enshrouded:
