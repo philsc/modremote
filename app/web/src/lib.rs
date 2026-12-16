@@ -202,6 +202,11 @@ fn Login() -> impl IntoView {
                 Err(f) => {
                     pin.set(String::new());
                     ctx.error.set(Some(f.message));
+                    // The PIN was reset meanwhile, so a new one must be
+                    // set on the PC first: show that.
+                    if f.status == 409 {
+                        ctx.reload_session();
+                    }
                 }
             }
         });
@@ -339,6 +344,9 @@ fn Manager() -> impl IntoView {
             let result = fut.await;
             // The note goes with the list it describes.
             let loaded = fetch().await;
+            if loaded.is_ok() {
+                stale.set(false);
+            }
             // Draws the cards again, so a switch that was flipped shows the
             // mod's state even when the fetch failed.
             mods.update(|_| {});
