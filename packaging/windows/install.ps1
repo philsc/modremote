@@ -95,22 +95,33 @@ function Test-FirewallRule {
     }
     return $false
 }
-if (-not (Test-FirewallRule)) {
+# Cancelling Windows's own "has blocked some features of this app" prompt,
+# which shows when the program listens without a rule letting it in (e.g.
+# when the administrator prompt below was declined), adds inbound Block
+# rules for the program. They win over the Allow rule, so they go too.
+function Test-BlockRule {
+    $filters = Get-NetFirewallApplicationFilter | Where-Object { $_.Program -eq $target }
+    [bool]($filters | Get-NetFirewallRule |
+        Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' })
+}
+if (-not (Test-FirewallRule) -or (Test-BlockRule)) {
     Write-Host "Letting Mod Remote through the firewall from the local network (needs administrator rights)..."
     $name = $rule -replace "'", "''"
     $program = $target -replace "'", "''"
     # A rule of that name for another path, switched off, limited to
     # another protocol or port, or from an older install that let in any
-    # address, is replaced.
+    # address, is replaced. Block rules for the program are removed.
     $cmd = "Remove-NetFirewallRule -DisplayName '$name' -ErrorAction SilentlyContinue; " +
+        "Get-NetFirewallApplicationFilter | Where-Object { `$_.Program -eq '$program' } | Get-NetFirewallRule | " +
+        "Where-Object { `$_.Direction -eq 'Inbound' -and `$_.Action -eq 'Block' } | Remove-NetFirewallRule; " +
         "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -RemoteAddress LocalSubnet -Program '$program'"
     # Declining the prompt throws; a command that fails in the elevated
     # window doesn't, so look for the rule afterwards either way.
     try {
         Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
     } catch { }
-    if (-not (Test-FirewallRule)) {
-        Write-Warning "The firewall rule wasn't added, so the phone may not reach the PC. Run install.ps1 again to retry."
+    if (-not (Test-FirewallRule) -or (Test-BlockRule)) {
+        Write-Warning "The firewall rule wasn't added, or a rule blocking Mod Remote wasn't removed, so the phone may not reach the PC. Run install.ps1 again to retry."
     }
 }
 

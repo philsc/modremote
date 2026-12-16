@@ -75,7 +75,8 @@ Don't forward the port to the internet: the page uses plain HTTP.
    - lets the program through the firewall on **private** networks, from
      the PC's own subnet only (it asks for administrator rights for this).
      A phone on another subnet, as with some guest or mesh Wi-Fi, can't get
-     through.
+     through. It also removes rules that block the program, which Windows
+     adds when its own firewall prompt for it is cancelled.
    - starts the program now
 4. A browser opens on the PC so you can choose a PIN. The page then shows the
    address to open on your phone, e.g. `http://192.168.0.29:8787`.

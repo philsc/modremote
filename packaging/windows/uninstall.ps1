@@ -20,13 +20,23 @@ if (Test-Path -LiteralPath $dir) {
     $left += "the program's folder"
 }
 $rule = "Mod Remote web page ($env:USERNAME)"
-if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) {
+$target = Join-Path $dir "modremote.exe"
+# install.ps1's rule, and any other for the program, such as the Block
+# rules Windows adds when its firewall prompt is cancelled.
+function Test-FirewallRules {
+    [bool](Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) -or
+        [bool](Get-NetFirewallApplicationFilter | Where-Object { $_.Program -eq $target })
+}
+if (Test-FirewallRules) {
     $name = $rule -replace "'", "''"
-    Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", "Remove-NetFirewallRule -DisplayName '$name'"
-    # Declining the prompt only prints an error, so look for the rule again.
-    if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) {
-        Write-Warning "The firewall rule `"$rule`" is still there. Run uninstall.ps1 again to remove it."
-        $left += "the firewall rule"
+    $program = $target -replace "'", "''"
+    $cmd = "Remove-NetFirewallRule -DisplayName '$name' -ErrorAction SilentlyContinue; " +
+        "Get-NetFirewallApplicationFilter | Where-Object { `$_.Program -eq '$program' } | Get-NetFirewallRule | Remove-NetFirewallRule"
+    Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
+    # Declining the prompt only prints an error, so look for the rules again.
+    if (Test-FirewallRules) {
+        Write-Warning "Firewall rules for Mod Remote are still there. Run uninstall.ps1 again to remove them."
+        $left += "the firewall rules"
     }
 }
 if ($left) {
