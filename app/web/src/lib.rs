@@ -253,7 +253,12 @@ fn Manager() -> impl IntoView {
     // Fetches the game's state and the mods. Without the game's folder
     // there are no mods to list; the status bar says why.
     let fetch = move || async move {
-        let n = latest.get_value() + 1;
+        // Once the Manager is gone, e.g. after a logout during a change,
+        // there is nothing to fetch for, and `get_value` would panic.
+        let Some(n) = latest.try_get_value() else {
+            return Ok(());
+        };
+        let n = n + 1;
         latest.set_value(n);
         // Also false once the Manager is gone, e.g. after a logout.
         let current = move || latest.try_get_value() == Some(n);
