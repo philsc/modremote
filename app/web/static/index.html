@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#1d2b2a" />
+    <title>Mod Remote</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <noscript>This page needs JavaScript.</noscript>
+    <script type="module">
+      import init from "/modremote_web.js";
+      init({ module_or_path: "/modremote_web_bg.wasm" });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,303 @@
+//! Requests to the server.
+
+use std::future::Future;
+
+use gloo_net::http::{Request, Response};
+use modremote_core::{ApiError, InstallResult, MAX_UPLOAD_BYTES};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use wasm_bindgen::JsCast as _;
+use wasm_bindgen::closure::Closure;
+use web_sys::{AbortController, AbortSignal};
+
+/// How long a request and its answer may take before the page gives up on
+/// it. Without a limit, a request that never ends, e.g. because the PC went
+/// to sleep in the middle of it, would stop the polling for good, or leave
+/// a change "Working…" until the page is reloaded.
+const TIMEOUT_MS: i32 = 20_000;
+/// An upload sends up to [`MAX_UPLOAD_BYTES`], maybe over slow Wi-Fi, and
+/// the server installs it before it answers.
+const UPLOAD_TIMEOUT_MS: i32 = 15 * 60 * 1000;
+
+/// A request that failed: the server's error, or the network's (status 0).
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub status: u16,
+    pub message: String,
+    pub conflicts: Vec<String>,
+}
+
+impl Failure {
+    fn network(e: impl std::fmt::Display) -> Failure {
+        Failure {
+            status: 0,
+            message: format!("Couldn't reach the server: {e}"),
+            conflicts: Vec::new(),
+        }
+    }
+
+    /// The request was given up on; see [`TIMEOUT_MS`].
+    fn timeout() -> Failure {
+        Failure {
+            status: 0,
+            message: "The server didn't answer in time.".into(),
+            conflicts: Vec::new(),
+        }
+    }
+
+    /// The server answered with success, but its body couldn't be read.
+    fn bad_answer(status: u16, e: impl std::fmt::Display) -> Failure {
+        Failure {
+            status,
+            message: format!(
+                "The server's answer couldn't be read ({e}). Reload the page in case the server was updated."
+            ),
+            conflicts: Vec::new(),
+        }
+    }
+}
+
+async fn check(resp: Result<Response, gloo_net::Error>) -> Result<Response, Failure> {
+    let resp = resp.map_err(Failure::network)?;
+    if resp.ok() {
+        return Ok(resp);
+    }
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    Err(match serde_json::from_str::<ApiError>(&text) {
+        Ok(e) => Failure {
+            status,
+            message: capitalize(&e.error),
+            conflicts: e.conflicts,
+        },
+        Err(_) if status == 413 => too_big(),
+        Err(_) => Failure {
+            status,
+            message: format!("The server answered {status} {}", resp.status_text()),
+            conflicts: Vec::new(),
+        },
+    })
+}
+
+fn too_big() -> Failure {
+    Failure {
+        status: 413,
+        message: format!(
+            "The zip is too big. The server takes zips of up to {} MiB.",
+            MAX_UPLOAD_BYTES >> 20
+        ),
+        conflicts: Vec::new(),
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Aborts a request, and the reading of its answer, once it has taken too
+/// long.
+struct Deadline {
+    controller: AbortController,
+    timer: i32,
+    _abort: Closure<dyn FnMut()>,
+}
+
+impl Deadline {
+    fn new(ms: i32) -> Result<Deadline, Failure> {
+        let controller = AbortController::new().map_err(js_failure)?;
+        let abort = Closure::<dyn FnMut()>::new({
+            let controller = controller.clone();
+            move || controller.abort()
+        });
+        let timer = web_sys::window()
+            .ok_or_else(|| js_failure("no window".into()))?
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                abort.as_ref().unchecked_ref(),
+                ms,
+            )
+            .map_err(js_failure)?;
+        Ok(Deadline {
+            controller,
+            timer,
+            _abort: abort,
+        })
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        if let Some(w) = web_sys::window() {
+            w.clear_timeout_with_handle(self.timer);
+        }
+    }
+}
+
+/// Sends the request `build` makes and reads its answer with `read`, giving
+/// up after `ms`.
+async fn send<T, F>(
+    ms: i32,
+    build: impl FnOnce(&AbortSignal) -> Result<Request, gloo_net::Error>,
+    read: impl FnOnce(Response) -> F,
+) -> Result<T, Failure>
+where
+    F: Future<Output = Result<T, Failure>>,
+{
+    let deadline = Deadline::new(ms)?;
+    let result = async {
+        let req = build(&deadline.controller.signal()).map_err(Failure::network)?;
+        let resp = check(req.send().await).await?;
+        read(resp).await
+    }
+    .await;
+    // An aborted request fails with the browser's AbortError, which says
+    // less than this.
+    result.map_err(|f| {
+        if deadline.controller.signal().aborted() {
+            Failure::timeout()
+        } else {
+            f
+        }
+    })
+}
+
+async fn read_json<T: DeserializeOwned>(resp: Response) -> Result<T, Failure> {
+    resp.json()
+        .await
+        .map_err(|e| Failure::bad_answer(resp.status(), e))
+}
+
+async fn ignore(_: Response) -> Result<(), Failure> {
+    Ok(())
+}
+
+pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, Failure> {
+    send(
+        TIMEOUT_MS,
+        |s| Request::get(url).abort_signal(Some(s)).build(),
+        read_json,
+    )
+    .await
+}
+
+pub async fn post_json(url: &str, body: &impl Serialize) -> Result<(), Failure> {
+    send(
+        TIMEOUT_MS,
+        |s| Request::post(url).abort_signal(Some(s)).json(body),
+        ignore,
+    )
+    .await
+}
+
+pub async fn post_empty(url: &str) -> Result<(), Failure> {
+    send(
+        TIMEOUT_MS,
+        |s| Request::post(url).abort_signal(Some(s)).build(),
+        ignore,
+    )
+    .await
+}
+
+pub async fn delete(url: &str) -> Result<(), Failure> {
+    send(
+        TIMEOUT_MS,
+        |s| Request::delete(url).abort_signal(Some(s)).build(),
+        ignore,
+    )
+    .await
+}
+
+/// Uploads a mod zip. If it has mods that are already installed, asks
+/// whether to replace them and uploads it again if so.
+pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
+    // Saves sending a zip the server would refuse anyway.
+    if file.size() > MAX_UPLOAD_BYTES as f64 {
+        return Err(too_big());
+    }
+    let attempt = |replace: bool| {
+        let file = file.clone();
+        async move {
+            let form = web_sys::FormData::new().map_err(js_failure)?;
+            form.append_with_blob_and_filename("file", &file, &file.name())
+                .map_err(js_failure)?;
+            let url = if replace {
+                "/api/upload?replace=true"
+            } else {
+                "/api/upload"
+            };
+            send(
+                UPLOAD_TIMEOUT_MS,
+                |s| Request::post(url).abort_signal(Some(s)).body(form),
+                read_json::<InstallResult>,
+            )
+            .await
+        }
+    };
+    let result = match attempt(false).await {
+        Ok(r) => r,
+        Err(f) if f.status == 409 && !f.conflicts.is_empty() => {
+            let question = format!(
+                "Already installed: {}. Replace with the uploaded version? The old copy is kept in mods-backup.",
+                f.conflicts.join(", ")
+            );
+            if !confirm(&question) {
+                return Ok(Some("Nothing was installed.".into()));
+            }
+            attempt(true).await?
+        }
+        Err(f) => return Err(f),
+    };
+    let mut note = format!("Installed {}.", result.installed.join(", "));
+    if !result.replaced.is_empty() {
+        note.push_str(&format!(" Replaced {}.", result.replaced.join(", ")));
+    }
+    Ok(Some(note))
+}
+
+fn js_failure(e: wasm_bindgen::JsValue) -> Failure {
+    Failure {
+        status: 0,
+        message: format!("The browser refused: {e:?}"),
+        conflicts: Vec::new(),
+    }
+}
+
+pub fn confirm(question: &str) -> bool {
+    web_sys::window()
+        .and_then(|w| w.confirm_with_message(question).ok())
+        .unwrap_or(false)
+}
+
+/// Escapes a mod's folder name for a URL path segment.
+pub fn encode(segment: &str) -> String {
+    let mut out = String::new();
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_segments() {
+        assert_eq!(encode("better_bags-2"), "better_bags-2");
+        assert_eq!(encode("My Mod/1"), "My%20Mod%2F1");
+        assert_eq!(encode("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn capitalizes() {
+        assert_eq!(capitalize("log in first"), "Log in first");
+        assert_eq!(capitalize(""), "");
+    }
+}
