@@ -1,7 +1,7 @@
 //! Requests to the server.
 
 use gloo_net::http::{Request, RequestBuilder, Response};
-use modremote_core::{ApiError, InstallResult};
+use modremote_core::{ApiError, InstallResult, MAX_UPLOAD_BYTES};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -47,12 +47,24 @@ async fn check(resp: Result<Response, gloo_net::Error>) -> Result<Response, Fail
             message: capitalize(&e.error),
             conflicts: e.conflicts,
         },
+        Err(_) if status == 413 => too_big(),
         Err(_) => Failure {
             status,
             message: format!("The server answered {status} {}", resp.status_text()),
             conflicts: Vec::new(),
         },
     })
+}
+
+fn too_big() -> Failure {
+    Failure {
+        status: 413,
+        message: format!(
+            "The zip is too big. The server takes zips of up to {} MiB.",
+            MAX_UPLOAD_BYTES >> 20
+        ),
+        conflicts: Vec::new(),
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -86,6 +98,10 @@ pub async fn delete(url: &str) -> Result<(), Failure> {
 /// Uploads a mod zip. If it has mods that are already installed, asks
 /// whether to replace them and uploads it again if so.
 pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
+    // Saves sending a zip the server would refuse anyway.
+    if file.size() > MAX_UPLOAD_BYTES as f64 {
+        return Err(too_big());
+    }
     let send = |replace: bool| {
         let file = file.clone();
         async move {

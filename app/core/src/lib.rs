@@ -9,6 +9,8 @@ pub const MAX_PIN_LEN: usize = 32;
 /// The longest mod id accepted, well within Windows' path limit once it is
 /// a folder name under the game's folder.
 pub const MAX_MOD_ID_LEN: usize = 64;
+/// The largest mod zip the server takes, in bytes.
+pub const MAX_UPLOAD_BYTES: u64 = 512 << 20;
 
 /// Names Windows reserves for devices, which can't be folder names there.
 /// The superscript `COM¹` and the like can't occur, since ids are ASCII,

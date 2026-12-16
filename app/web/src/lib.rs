@@ -38,7 +38,10 @@ impl Ctx {
                     if retrying {
                         self.error.set(None);
                     }
-                    self.session.set(Some(s));
+                    // An unchanged session would redraw the whole page.
+                    if self.session.get_untracked().as_ref() != Some(&s) {
+                        self.session.set(Some(s));
+                    }
                 }
                 Err(f) => {
                     self.error.set(Some(f.message));
@@ -90,17 +93,7 @@ fn App() -> impl IntoView {
         Some(s) if s.needs_setup && s.setup_allowed => {
             view! { <Setup lan_url=s.lan_url /> }.into_any()
         }
-        Some(s) if s.needs_setup => view! {
-            <section class="card">
-                <h2>"Set a PIN first"</h2>
-                <p>
-                    "No PIN is set yet. On the gaming PC, open "
-                    <code>{local_url()}</code>
-                    " to choose one, then come back here."
-                </p>
-            </section>
-        }
-        .into_any(),
+        Some(s) if s.needs_setup => view! { <NeedsSetup /> }.into_any(),
         Some(_) => view! { <Login /> }.into_any(),
     };
 
@@ -185,6 +178,33 @@ fn Setup(lan_url: Option<String>) -> impl IntoView {
                 <p class="muted">"Then, on your phone (on the same Wi-Fi), open " <code>{url}</code></p>
             })}
         </form>
+    }
+}
+
+/// On another device before a PIN is set. It checks again every few
+/// seconds, and moves on to the login once the PIN is set on the PC.
+#[component]
+fn NeedsSetup() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let poll = set_interval_with_handle(
+        move || ctx.fetch_session(true),
+        std::time::Duration::from_secs(3),
+    )
+    .ok();
+    on_cleanup(move || {
+        if let Some(p) = poll {
+            p.clear();
+        }
+    });
+    view! {
+        <section class="card">
+            <h2>"Set a PIN first"</h2>
+            <p>
+                "No PIN is set yet. On the gaming PC, open "
+                <code>{local_url()}</code>
+                " to choose one. This page moves on to the login once it's set."
+            </p>
+        </section>
     }
 }
 
