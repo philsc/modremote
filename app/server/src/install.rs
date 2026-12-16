@@ -110,17 +110,28 @@ fn install_from(
         mods.push((manifest.id, dir));
     }
 
+    let mut conflicts = Vec::new();
     let mut existing = Vec::new();
+    // A folder can be a copy of two of the ids, one by its name and the
+    // other by its mod.json. It's backed up once, by the first of them, so
+    // the second doesn't back up what the first just installed there.
+    let mut claimed = HashSet::new();
     for (id, _) in &mods {
         let copies = game.copies_of(id)?;
+        if copies.is_empty() {
+            continue;
+        }
+        conflicts.push(id.clone());
+        let copies: Vec<_> = copies
+            .into_iter()
+            .filter(|(path, _)| claimed.insert(path.clone()))
+            .collect();
         if !copies.is_empty() {
             existing.push((id.clone(), copies));
         }
     }
-    if !existing.is_empty() && !replace {
-        return Err(InstallError::Conflicts(
-            existing.into_iter().map(|(id, _)| id).collect(),
-        ));
+    if !conflicts.is_empty() && !replace {
+        return Err(InstallError::Conflicts(conflicts));
     }
 
     let mut result = InstallResult {
@@ -152,7 +163,7 @@ fn install_from(
         if let Err(e) = step {
             return Err(failed(e, &id, &moved, &result.installed).into());
         }
-        if !old.is_empty() {
+        if conflicts.contains(&id) {
             result.replaced.push(id.clone());
         }
         result.installed.push(id);
@@ -478,6 +489,39 @@ mod tests {
         assert_eq!(mods[0].folder, "better_bags");
         assert_eq!(mods[0].version.as_deref(), Some("2.0.0"));
         assert!(mods[0].enabled);
+    }
+
+    #[test]
+    fn backs_up_a_folder_that_is_a_copy_of_two_ids_once() {
+        // The folder is named after one id and its mod.json has the other,
+        // in either order of the two ids.
+        for (folder, inside) in [("aaa", "zzz"), ("zzz", "aaa")] {
+            let (_tmp, game) = game();
+            let old = game.enabled_dir().join(folder);
+            fs::create_dir_all(&old).unwrap();
+            fs::write(old.join("mod.json"), manifest(inside, "1.0.0")).unwrap();
+
+            let zip = || {
+                zip_of(&[
+                    ("aaa/mod.json", &manifest("aaa", "2.0.0")),
+                    ("zzz/mod.json", &manifest("zzz", "2.0.0")),
+                ])
+            };
+            match install_zip(&game, zip(), false) {
+                Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["aaa", "zzz"]),
+                r => panic!("{r:?}"),
+            }
+            let r = install_zip(&game, zip(), true).unwrap();
+            assert_eq!(r.installed, ["aaa", "zzz"]);
+            assert_eq!(r.replaced, ["aaa", "zzz"]);
+            let mods = game.list().unwrap();
+            let found: Vec<_> = mods
+                .iter()
+                .map(|m| (m.folder.as_str(), m.version.as_deref()))
+                .collect();
+            assert_eq!(found, [("aaa", Some("2.0.0")), ("zzz", Some("2.0.0"))]);
+            assert_eq!(fs::read_dir(game.backup_dir()).unwrap().count(), 1);
+        }
     }
 
     #[test]
