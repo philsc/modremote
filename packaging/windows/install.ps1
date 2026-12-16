@@ -85,11 +85,13 @@ function Test-FirewallRule {
     foreach ($r in @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) {
         $program = ($r | Get-NetFirewallApplicationFilter).Program
         $remote = @(($r | Get-NetFirewallAddressFilter).RemoteAddress)
+        $ports = $r | Get-NetFirewallPortFilter
         # A rule someone switched off or changed in the firewall settings
         # doesn't count either, so running the script again fixes it.
         $private = $r.Profile -eq 'Any' -or $r.Profile.ToString() -match 'Private'
         if ($r.Enabled -eq 'True' -and $r.Action -eq 'Allow' -and $r.Direction -eq 'Inbound' -and
-            $private -and $program -eq $target -and $remote -contains "LocalSubnet") { return $true }
+            $private -and $program -eq $target -and $remote -contains "LocalSubnet" -and
+            $ports.Protocol -eq 'TCP' -and $ports.LocalPort -eq 'Any') { return $true }
     }
     return $false
 }
@@ -97,8 +99,9 @@ if (-not (Test-FirewallRule)) {
     Write-Host "Letting Mod Remote through the firewall from the local network (needs administrator rights)..."
     $name = $rule -replace "'", "''"
     $program = $target -replace "'", "''"
-    # A rule of that name for another path, switched off, or from an older
-    # install that let in any address, is replaced.
+    # A rule of that name for another path, switched off, limited to
+    # another protocol or port, or from an older install that let in any
+    # address, is replaced.
     $cmd = "Remove-NetFirewallRule -DisplayName '$name' -ErrorAction SilentlyContinue; " +
         "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -RemoteAddress LocalSubnet -Program '$program'"
     # Declining the prompt throws; a command that fails in the elevated

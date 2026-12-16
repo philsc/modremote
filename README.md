@@ -83,6 +83,10 @@ Don't forward the port to the internet: the page uses plain HTTP.
 Windows must treat your Wi-Fi or Ethernet as a *Private* network for the
 phone to reach the PC. The log is in `%APPDATA%\modremote\server.log`.
 
+The program looks up the phone address only when it starts. If the network
+wasn't up yet at logon, the page and the log don't show it; running
+`install.ps1` again restarts the program, which fixes that.
+
 ## Install on Linux
 
 ```sh
