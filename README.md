@@ -1,0 +1,173 @@
+# Mod Remote
+
+Manage the game mods on your gaming PC from your phone's browser. For now it
+supports [Enshrouded](https://store.steampowered.com/app/1203620/); more games,
+like Skyrim, may follow. It is one small program that runs on
+the PC and serves a page on your home network. From that page you can:
+
+- see the installed mods
+- turn mods on and off
+- upload a mod zip (e.g. downloaded from Nexus Mods on the phone)
+- delete mods
+
+It works with mods for [EML](https://brabb3l.github.io/kfc-parser/eml/), the
+Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
+
+- **Turning a mod off** moves its folder to `<game>/mods-disabled/`, which EML
+  doesn't read. EML has no list of enabled mods of its own.
+- **Uploading a mod you already have** (the same id in its `mod.json`,
+  whatever its folder is called) asks before replacing it. The old copy goes
+  to `<game>/mods-backup/`, which nothing clears out, so delete old copies
+  there once you don't need them.
+- **While Enshrouded is running**, changes are refused, because the game only
+  reads mods when it starts.
+- **Shroudtopia mods** are not supported, and neither is installing EML itself.
+
+## Security
+
+Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
+
+- You choose the PIN in a browser on the gaming PC itself. Setup is refused
+  from any other device.
+- Each phone logs in once and stays logged in.
+- After 5 wrong PINs, each within a day of the one before, logins are
+  refused for a minute. Each time that happens again the wait doubles, up
+  to a day, until the right PIN is entered. This counts every device's
+  wrong PINs together, so if someone else's keep you out, log in on the PC
+  itself: the wait doesn't apply there, and the right PIN ends it for
+  everyone. Restarting the program ends it too.
+- The page only answers when opened by the PC's IP address, or as
+  `localhost` on the PC. Names like `my-pc.local` are refused, so that
+  other web pages can't reach the server through a name of their own (DNS
+  rebinding).
+- `modremote --reset-pin` forgets the PIN and logs out every device. A
+  server that is already running picks that up; it needn't be stopped. On
+  Windows the program isn't on the PATH and has no console, so run it as
+  below, which waits for it to finish; it reports what it did in the log:
+
+  ```powershell
+  Start-Process -Wait "$env:LOCALAPPDATA\modremote\modremote.exe" --reset-pin   # result in %APPDATA%\modremote\server.log
+  ```
+
+Don't forward the port to the internet: the page uses plain HTTP.
+
+## Install on Windows
+
+1. Copy `modremote.exe`, `install.ps1` and `uninstall.ps1` to the PC,
+   all in one folder (see "Build" below for where they come from).
+2. Open PowerShell in that folder (in Explorer, type `powershell` in the
+   address bar and press Enter) and run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File install.ps1
+   ```
+
+   Running it this way keeps its messages and any error on screen; right-click
+   → **Run with PowerShell** closes the window as soon as it ends.
+
+   Add `-GameDir "D:\SteamLibrary\steamapps\common\Enshrouded"` if the game
+   isn't found automatically, or `-Port 8787` to pick a different port.
+   Running the script again, e.g. to update the program, keeps these unless
+   you give them again; `-FindGame` goes back to finding the game.
+3. The script:
+   - copies the program to `%LOCALAPPDATA%\modremote`
+   - starts it at every logon (with no window)
+   - lets the program through the firewall on **private** networks, from
+     the PC's own subnet only (it asks for administrator rights for this).
+     A phone on another subnet, as with some guest or mesh Wi-Fi, can't get
+     through. It also removes rules that block the program, which Windows
+     adds when its own firewall prompt for it is cancelled.
+   - starts the program now
+4. A browser opens on the PC so you can choose a PIN. The page then shows the
+   address to open on your phone, e.g. `http://192.168.0.29:8787`.
+
+Windows must treat your Wi-Fi or Ethernet as a *Private* network for the
+phone to reach the PC. The log is in `%APPDATA%\modremote\server.log`.
+
+The program looks up the phone address only when it starts. If the network
+wasn't up yet at logon, the page and the log don't show it; running
+`install.ps1` again restarts the program, which fixes that.
+
+## Install on Linux
+
+```sh
+install -Dm755 modremote ~/.local/bin/modremote
+install -Dm644 modremote.service ~/.config/systemd/user/modremote.service
+systemctl --user daemon-reload
+systemctl --user enable --now modremote
+```
+
+1. Open `http://localhost:8787` on the PC to choose a PIN. `journalctl --user
+   -u modremote` shows the address to open on your phone. If it doesn't,
+   the network wasn't up yet when the service started; `systemctl --user
+   restart modremote` fixes that.
+2. If a firewall is on, open TCP port 8787 to your local network. For
+   example, if your network is `192.168.1.x`:
+   `sudo ufw allow from 192.168.1.0/24 to any port 8787 proto tcp`.
+   `ip -4 addr` shows your network's range.
+3. The game is found in Steam's libraries, including Flatpak Steam. If it
+   isn't, add `--game-dir <folder>` to `ExecStart`.
+4. Under Proton, EML needs this Steam launch option for Enshrouded:
+
+   ```
+   WINEDLLOVERRIDES="dbghelp=native,builtin" %command%
+   ```
+
+To update, run the `install` line for `modremote` again, then
+`systemctl --user restart modremote`: the service keeps running the old
+program until it restarts.
+
+## Options
+
+```
+--game-dir <DIR>     the Enshrouded folder, with enshrouded.exe (default: found through Steam)
+--listen <ADDR>      address and port to serve on (default: 0.0.0.0:8787)
+--config-dir <DIR>   where the PIN and sessions are kept, and on Windows the log
+                     (default: %APPDATA%\modremote or ~/.config/modremote)
+--no-browser         don't open the PIN setup page on start
+--reset-pin          forget the PIN and log out every device, then exit
+```
+
+The Windows build has no console, so `--help` and mistakes in the options
+go to `%APPDATA%\modremote\server.log` instead. The options are listed here
+too.
+
+## Build
+
+Everything builds with Bazel on Linux, including the Windows `.exe`. The C
+toolchain is the hermetic `llvm` module, which cross-compiles for Windows
+(MinGW). Rust targets `x86_64-pc-windows-gnullvm`. Each build is a single
+file with the page built in.
+
+```sh
+bazel test //...                          # all tests
+bazel build -c opt //packaging:linux      # bazel-bin/packaging/linux/
+bazel build -c opt //packaging:windows    # bazel-bin/packaging/windows/
+bazel build --config=lint //...           # clippy
+```
+
+If your Bazel settings keep build outputs remote (`--remote_download_minimal`),
+add `--remote_download_toplevel` so the binaries end up in `bazel-bin`.
+
+Layout:
+
+- `app/core`: the JSON types shared by the server and the page.
+- `app/server`: the axum server. The main modules:
+  - `mods.rs`: listing, turning mods on and off, deleting.
+  - `install.rs`: installing from zips.
+  - `auth.rs`: the PIN and sessions.
+  - `gamedir.rs`: finding the game through Steam.
+  - `game.rs`: checking whether the game is running.
+- `app/web`: the page, in Leptos (client-side rendered), compiled to
+  WebAssembly with wasm-bindgen.
+- `packaging`: the files to copy to each PC. Each target builds the server
+  for its own platform.
+- `tools/platforms`: the Linux and Windows platforms, and the
+  config_settings that the crates' `select()`s use. rules_rust's own don't include the gnullvm triple.
+
+After editing a `Cargo.toml`:
+
+```sh
+bazel run @rules_rust//tools/upstream_wrapper:cargo -- update --workspace --manifest-path=$PWD/Cargo.toml
+CARGO_BAZEL_REPIN=1 bazel mod tidy
+```

@@ -1,0 +1,139 @@
+# Installs modremote for the current Windows user:
+#   - copies modremote.exe to %LOCALAPPDATA%\modremote
+#   - starts it now, and at every logon through a Startup shortcut
+#   - lets it through Windows Firewall from the local network, on private
+#     networks only (asks for administrator rights once)
+#
+# Run from the folder with the exe:
+#   powershell -ExecutionPolicy Bypass -File install.ps1 [-GameDir "D:\SteamLibrary\steamapps\common\Enshrouded"] [-Port 8787]
+# Running it again (e.g. to update) keeps the -GameDir and -Port of the
+# last run unless they are given again. -FindGame goes back to finding the
+# game through Steam. (-GameDir "" can't do that: Windows PowerShell leaves
+# an empty argument out when it starts another program, here powershell.)
+param(
+    [string]$Exe = (Join-Path $PSScriptRoot "modremote.exe"),
+    [string]$GameDir = "",
+    [switch]$FindGame,
+    [int]$Port = 8787
+)
+$ErrorActionPreference = "Stop"
+
+if ($FindGame -and $GameDir) { throw "Give either -GameDir or -FindGame, not both." }
+
+if (-not (Test-Path -LiteralPath $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
+
+# The last run's options, from the Startup shortcut it made.
+$shell = New-Object -ComObject WScript.Shell
+$linkPath = Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk"
+$previous = if (Test-Path -LiteralPath $linkPath) { $shell.CreateShortcut($linkPath).Arguments } else { "" }
+if (-not $PSBoundParameters.ContainsKey("Port") -and $previous -match '--listen \S+:(\d+)') {
+    $Port = [int]$Matches[1]
+}
+$gameArg = ""
+if ($GameDir) {
+    # The program starts in its own folder, so a relative path must become
+    # an absolute one. A trailing backslash (as in D:\) would escape the
+    # closing quote of --game-dir "...", so it's doubled: "D:\\" reaches the
+    # program as D:\.
+    $GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
+    if ($GameDir.EndsWith('\')) { $GameDir += '\' }
+    $gameArg = " --game-dir `"$GameDir`""
+} elseif (-not $FindGame -and $previous -match ' --game-dir ".*"') {
+    # Already resolved and quoted by the run that wrote it.
+    $gameArg = $Matches[0]
+}
+
+$dir = Join-Path $env:LOCALAPPDATA "modremote"
+$target = Join-Path $dir "modremote.exe"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+# Stop this user's running copies, and wait until Windows lets go of the
+# exe, so that it can be replaced. That includes one started from anywhere
+# else (e.g. by double-clicking modremote.exe in Downloads), which would
+# keep the port.
+$session = (Get-Process -Id $PID).SessionId
+$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
+if ($running) {
+    $running | Stop-Process -Force
+    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+}
+# When -Exe is the installed copy itself, there's nothing to copy, and
+# Copy-Item would refuse to copy a file onto itself.
+if ((Resolve-Path -LiteralPath $Exe).ProviderPath -ne $target) {
+    Copy-Item -Force -LiteralPath $Exe -Destination $target
+}
+# A downloaded exe carries the Mark of the Web, which Copy-Item keeps. It
+# would make Windows ask before starting the unsigned exe, also at logon,
+# where nobody may see the prompt.
+Unblock-File -LiteralPath $target
+
+$arguments = "--listen 0.0.0.0:$Port$gameArg"
+
+$link = $shell.CreateShortcut($linkPath)
+$link.TargetPath = $target
+$link.Arguments = $arguments
+$link.WorkingDirectory = $dir
+$link.Description = "Manage game mods from your phone"
+$link.Save()
+
+# The rule allows the program rather than a port, so it stays right when
+# the script runs again with another -Port. Each Windows user has their own
+# copy of the program, so each gets their own rule. It only lets in the
+# local network, so not a forwarded port or a VPN.
+$rule = "Mod Remote web page ($env:USERNAME)"
+function Test-FirewallRule {
+    foreach ($r in @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) {
+        $program = ($r | Get-NetFirewallApplicationFilter).Program
+        $remote = @(($r | Get-NetFirewallAddressFilter).RemoteAddress)
+        $ports = $r | Get-NetFirewallPortFilter
+        # A rule someone switched off or changed in the firewall settings
+        # doesn't count either, so running the script again fixes it.
+        $private = $r.Profile -eq 'Any' -or $r.Profile.ToString() -match 'Private'
+        if ($r.Enabled -eq 'True' -and $r.Action -eq 'Allow' -and $r.Direction -eq 'Inbound' -and
+            $private -and $program -eq $target -and $remote -contains "LocalSubnet" -and
+            $ports.Protocol -eq 'TCP' -and $ports.LocalPort -eq 'Any') { return $true }
+    }
+    return $false
+}
+# Cancelling Windows's own "has blocked some features of this app" prompt,
+# which shows when the program listens without a rule letting it in (e.g.
+# when the administrator prompt below was declined), adds inbound Block
+# rules for the program. They win over the Allow rule, so they go too.
+function Test-BlockRule {
+    $filters = Get-NetFirewallApplicationFilter | Where-Object { $_.Program -eq $target }
+    [bool]($filters | Get-NetFirewallRule |
+        Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' })
+}
+if (-not (Test-FirewallRule) -or (Test-BlockRule)) {
+    Write-Host "Letting Mod Remote through the firewall from the local network (needs administrator rights)..."
+    $name = $rule -replace "'", "''"
+    $program = $target -replace "'", "''"
+    # A rule of that name for another path, switched off, limited to
+    # another protocol or port, or from an older install that let in any
+    # address, is replaced. Block rules for the program are removed.
+    $cmd = "Remove-NetFirewallRule -DisplayName '$name' -ErrorAction SilentlyContinue; " +
+        "Get-NetFirewallApplicationFilter | Where-Object { `$_.Program -eq '$program' } | Get-NetFirewallRule | " +
+        "Where-Object { `$_.Direction -eq 'Inbound' -and `$_.Action -eq 'Block' } | Remove-NetFirewallRule; " +
+        "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -RemoteAddress LocalSubnet -Program '$program'"
+    # Declining the prompt throws; a command that fails in the elevated
+    # window doesn't, so look for the rule afterwards either way.
+    try {
+        Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
+    } catch { }
+    if (-not (Test-FirewallRule) -or (Test-BlockRule)) {
+        Write-Warning "The firewall rule wasn't added, or a rule blocking Mod Remote wasn't removed, so the phone may not reach the PC. Run install.ps1 again to retry."
+    }
+}
+
+$server = Start-Process -FilePath $target -ArgumentList $arguments -WorkingDirectory $dir -PassThru
+# It exits right away when it can't start, e.g. when another program has
+# the port. Why is in the log.
+Start-Sleep -Seconds 2
+if ($server.HasExited) {
+    Write-Warning "Installed to $target, but it stopped right after starting. See why in $env:APPDATA\modremote\server.log"
+    exit 1
+}
+Write-Host "Installed to $target and started it. It starts again at every logon."
+Write-Host "A browser opens on this PC to choose a PIN the first time."
+Write-Host "Log: $env:APPDATA\modremote\server.log"
+Write-Host "Your Wi-Fi network must be set to Private in Windows for the phone to reach it."
