@@ -1,9 +1,23 @@
 //! Requests to the server.
 
-use gloo_net::http::{Request, RequestBuilder, Response};
+use std::future::Future;
+
+use gloo_net::http::{Request, Response};
 use modremote_core::{ApiError, InstallResult, MAX_UPLOAD_BYTES};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use wasm_bindgen::JsCast as _;
+use wasm_bindgen::closure::Closure;
+use web_sys::{AbortController, AbortSignal};
+
+/// How long a request and its answer may take before the page gives up on
+/// it. Without a limit, a request that never ends, e.g. because the PC went
+/// to sleep in the middle of it, would stop the polling for good, or leave
+/// a change "Working…" until the page is reloaded.
+const TIMEOUT_MS: i32 = 20_000;
+/// An upload sends up to [`MAX_UPLOAD_BYTES`], maybe over slow Wi-Fi, and
+/// the server installs it before it answers.
+const UPLOAD_TIMEOUT_MS: i32 = 15 * 60 * 1000;
 
 /// A request that failed: the server's error, or the network's (status 0).
 #[derive(Clone, Debug)]
@@ -18,6 +32,15 @@ impl Failure {
         Failure {
             status: 0,
             message: format!("Couldn't reach the server: {e}"),
+            conflicts: Vec::new(),
+        }
+    }
+
+    /// The request was given up on; see [`TIMEOUT_MS`].
+    fn timeout() -> Failure {
+        Failure {
+            status: 0,
+            message: "The server didn't answer in time.".into(),
             conflicts: Vec::new(),
         }
     }
@@ -75,24 +98,116 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, Failure> {
-    let resp = check(Request::get(url).send().await).await?;
+/// Aborts a request, and the reading of its answer, once it has taken too
+/// long.
+struct Deadline {
+    controller: AbortController,
+    timer: i32,
+    _abort: Closure<dyn FnMut()>,
+}
+
+impl Deadline {
+    fn new(ms: i32) -> Result<Deadline, Failure> {
+        let controller = AbortController::new().map_err(js_failure)?;
+        let abort = Closure::<dyn FnMut()>::new({
+            let controller = controller.clone();
+            move || controller.abort()
+        });
+        let timer = web_sys::window()
+            .ok_or_else(|| js_failure("no window".into()))?
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                abort.as_ref().unchecked_ref(),
+                ms,
+            )
+            .map_err(js_failure)?;
+        Ok(Deadline {
+            controller,
+            timer,
+            _abort: abort,
+        })
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        if let Some(w) = web_sys::window() {
+            w.clear_timeout_with_handle(self.timer);
+        }
+    }
+}
+
+/// Sends the request `build` makes and reads its answer with `read`, giving
+/// up after `ms`.
+async fn send<T, F>(
+    ms: i32,
+    build: impl FnOnce(&AbortSignal) -> Result<Request, gloo_net::Error>,
+    read: impl FnOnce(Response) -> F,
+) -> Result<T, Failure>
+where
+    F: Future<Output = Result<T, Failure>>,
+{
+    let deadline = Deadline::new(ms)?;
+    let result = async {
+        let req = build(&deadline.controller.signal()).map_err(Failure::network)?;
+        let resp = check(req.send().await).await?;
+        read(resp).await
+    }
+    .await;
+    // An aborted request fails with the browser's AbortError, which says
+    // less than this.
+    result.map_err(|f| {
+        if deadline.controller.signal().aborted() {
+            Failure::timeout()
+        } else {
+            f
+        }
+    })
+}
+
+async fn read_json<T: DeserializeOwned>(resp: Response) -> Result<T, Failure> {
     resp.json()
         .await
         .map_err(|e| Failure::bad_answer(resp.status(), e))
 }
 
+async fn ignore(_: Response) -> Result<(), Failure> {
+    Ok(())
+}
+
+pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, Failure> {
+    send(
+        TIMEOUT_MS,
+        |s| Request::get(url).abort_signal(Some(s)).build(),
+        read_json,
+    )
+    .await
+}
+
 pub async fn post_json(url: &str, body: &impl Serialize) -> Result<(), Failure> {
-    let req = Request::post(url).json(body).map_err(Failure::network)?;
-    check(req.send().await).await.map(drop)
+    send(
+        TIMEOUT_MS,
+        |s| Request::post(url).abort_signal(Some(s)).json(body),
+        ignore,
+    )
+    .await
 }
 
 pub async fn post_empty(url: &str) -> Result<(), Failure> {
-    check(Request::post(url).send().await).await.map(drop)
+    send(
+        TIMEOUT_MS,
+        |s| Request::post(url).abort_signal(Some(s)).build(),
+        ignore,
+    )
+    .await
 }
 
 pub async fn delete(url: &str) -> Result<(), Failure> {
-    check(Request::delete(url).send().await).await.map(drop)
+    send(
+        TIMEOUT_MS,
+        |s| Request::delete(url).abort_signal(Some(s)).build(),
+        ignore,
+    )
+    .await
 }
 
 /// Uploads a mod zip. If it has mods that are already installed, asks
@@ -113,12 +228,12 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
             } else {
                 "/api/upload"
             };
-            let req: RequestBuilder = Request::post(url);
-            let req = req.body(form).map_err(Failure::network)?;
-            let resp = check(req.send().await).await?;
-            resp.json::<InstallResult>()
-                .await
-                .map_err(|e| Failure::bad_answer(resp.status(), e))
+            send(
+                UPLOAD_TIMEOUT_MS,
+                |s| Request::post(url).abort_signal(Some(s)).body(form),
+                read_json::<InstallResult>,
+            )
+            .await
         }
     };
     let result = match send(false).await {

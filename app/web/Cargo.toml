@@ -18,6 +18,8 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 modremote_core = { path = "../core" }
 web-sys = { workspace = true, features = [
+  "AbortController",
+  "AbortSignal",
   "Blob",
   "Document",
   "Event",

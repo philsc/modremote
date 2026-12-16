@@ -268,8 +268,8 @@ fn Manager() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let status = RwSignal::new(None::<Status>);
     let mods = RwSignal::new(None::<Vec<ModInfo>>);
-    // The last poll failed, so the status may be out of date.
-    let stale = RwSignal::new(false);
+    // Why the last poll failed, if it did, so the status may be out of date.
+    let stale = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
 
     // The number of the latest fetch. An older one that finishes later
@@ -335,9 +335,9 @@ fn Manager() -> impl IntoView {
                 let result = fetch().await;
                 polling.try_set_value(false);
                 match result {
-                    Ok(()) => stale.set(false),
+                    Ok(()) => stale.set(None),
                     Err(f) if f.status == 401 => fetch_failed(f),
-                    Err(_) => stale.set(true),
+                    Err(f) => stale.set(Some(stale_reason(f))),
                 }
             })
         },
@@ -365,7 +365,7 @@ fn Manager() -> impl IntoView {
             // The note goes with the list it describes.
             let loaded = fetch().await;
             if loaded.is_ok() {
-                stale.set(false);
+                stale.set(None);
             }
             // Draws the cards again, so a switch that was flipped shows the
             // mod's state even when the fetch failed.
@@ -509,7 +509,7 @@ fn ModCard(
 }
 
 #[component]
-fn StatusBar(status: Status, stale: bool) -> impl IntoView {
+fn StatusBar(status: Status, stale: Option<String>) -> impl IntoView {
     let game = match &status.game_dir {
         None => view! {
             <li class="bad">"Enshrouded's folder wasn't found. Start the server with --game-dir."</li>
@@ -533,15 +533,23 @@ fn StatusBar(status: Status, stale: bool) -> impl IntoView {
             .into_any()
         }
     });
-    let stale = stale.then(|| {
-        view! { <li class="bad">"The server isn't answering, so this may be out of date."</li> }
-    });
+    let stale = stale.map(|reason| view! { <li class="bad">{reason}</li> });
     view! {
         <ul class="status">
             {stale}
             {game}
             {eml}
         </ul>
+    }
+}
+
+/// What the status bar says when a poll failed. When the server did answer,
+/// its own message says more than that it isn't answering.
+fn stale_reason(f: Failure) -> String {
+    if f.status == 0 {
+        "The server isn't answering, so this may be out of date.".into()
+    } else {
+        format!("This may be out of date. {}", f.message)
     }
 }
 
@@ -559,4 +567,26 @@ fn local_url() -> String {
 pub fn start() {
     console_error_panic_hook::set_once();
     leptos::mount::mount_to_body(App);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_why_a_poll_failed() {
+        let failure = |status, message: &str| Failure {
+            status,
+            message: message.into(),
+            conflicts: Vec::new(),
+        };
+        assert_eq!(
+            stale_reason(failure(0, "The server didn't answer in time.")),
+            "The server isn't answering, so this may be out of date."
+        );
+        assert_eq!(
+            stale_reason(failure(500, "Reading the mods folder failed")),
+            "This may be out of date. Reading the mods folder failed"
+        );
+    }
 }

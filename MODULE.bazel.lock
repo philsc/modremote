@@ -519,8 +519,8 @@
           "FILE:@@//Cargo.lock b6e7a437f22b8281944727feec3f02a54ac558815134e57a6c91b60093c8e233",
           "FILE:@@//Cargo.toml 1b7005dcca44e8764be2a5807e821fdea67b5e5c3bde2107558eaa7458a474c4",
           "FILE:@@//app/core/Cargo.toml efc9d7789e91f516228ad5cb6a8ee26ad24359fa3e7a30c9492d21817d993131",
-          "FILE:@@//app/web/Cargo.toml ec93bd4b5d1b0073a7b932a7c8787fe3ae449953d9be6f26a5b9ea2d8c99f6b7",
-          "FILE:@@//cargo-bazel-lock.json 9647d08770dd2f57f8b6ad463a2233311b96c27bf4b58d8e72bea6d7ec5ee9c8"
+          "FILE:@@//app/web/Cargo.toml 59f298f8465d28d48a85839d7ed22d22be6151beb6dfa86251d6dd6c753774b3",
+          "FILE:@@//cargo-bazel-lock.json 6e1b6f7880ed43c649226fc36fd52f34d4697d372d8b482a5f8ce97a906ab4cb"
         ],
         "generatedRepoSpecs": {
           "crates": {
