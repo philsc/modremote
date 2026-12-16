@@ -3,11 +3,13 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use modremote_core::{
     ApiError, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo, PinRequest,
@@ -218,16 +220,46 @@ fn with_cookie(token: &str) -> [(header::HeaderName, HeaderValue); 1] {
     )]
 }
 
-fn is_local(addr: SocketAddr) -> bool {
-    addr.ip().to_canonical().is_loopback()
+/// Both ends of a connection.
+#[derive(Clone, Copy, Debug)]
+pub struct Peer {
+    /// The client's address.
+    pub remote: SocketAddr,
+    /// The server's address the client connected to.
+    pub local: SocketAddr,
+}
+
+impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        let remote = *stream.remote_addr();
+        Peer {
+            remote,
+            // Only fails on a closed socket. No client connects from the
+            // unspecified address, so the client then counts as the PC
+            // only over loopback.
+            local: stream
+                .io()
+                .local_addr()
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0))),
+        }
+    }
+}
+
+/// Whether the client runs on this PC: it connected over loopback, or from
+/// the very address it connected to (e.g. a browser on the PC opening the
+/// PC's LAN address, when the server listens only there). A TCP client
+/// can't fake its address, since it has to finish the handshake.
+fn is_local(peer: Peer) -> bool {
+    let remote = peer.remote.ip().to_canonical();
+    remote.is_loopback() || remote == peer.local.ip().to_canonical()
 }
 
 async fn session(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
 ) -> Json<Session> {
-    let local = is_local(addr);
+    let local = is_local(peer);
     Json(Session {
         logged_in: logged_in(&state, &headers),
         needs_setup: state.auth.needs_setup(),
@@ -238,10 +270,10 @@ async fn session(
 
 async fn setup(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    if !is_local(addr) {
+    if !is_local(peer) {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
             "the PIN can only be set from a browser on the PC that runs the server",
@@ -262,10 +294,10 @@ async fn setup(
 
 async fn login(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    match state.auth.login(&req.pin, is_local(addr)) {
+    match state.auth.login(&req.pin, is_local(peer)) {
         Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
         Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
         Err(LoginError::Locked(secs)) => Err(AppError::new(
@@ -510,8 +542,10 @@ mod tests {
                 req.headers_mut()
                     .insert(header::HOST, HeaderValue::from_static(host));
             }
-            let app =
-                router(self.state.clone()).layer(MockConnectInfo(SocketAddr::from((from, 50000))));
+            let app = router(self.state.clone()).layer(MockConnectInfo(Peer {
+                remote: SocketAddr::from((from, 50000)),
+                local: SocketAddr::from((if from == LOCAL { LOCAL } else { PC }, 8787)),
+            }));
             let resp = app.oneshot(req).await.unwrap();
             let status = resp.status();
             let headers = resp.headers().clone();
@@ -531,6 +565,8 @@ mod tests {
 
     const LOCAL: [u8; 4] = [127, 0, 0, 1];
     const PHONE: [u8; 4] = [192, 168, 1, 50];
+    /// The PC's LAN address, which a browser on the PC can connect from too.
+    const PC: [u8; 4] = [192, 168, 1, 2];
 
     fn json_post(uri: &str, body: &str) -> Request<Body> {
         Request::post(uri)
@@ -629,6 +665,26 @@ mod tests {
             .send(LOCAL, json_post("/api/setup", r#"{"pin":"9999"}"#))
             .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// With --listen on the PC's LAN address only, the PC's browser
+    /// connects from that address, not loopback.
+    #[tokio::test]
+    async fn the_pc_sets_the_pin_through_its_lan_address() {
+        let h = harness(|| false);
+        let (_, _, body) = h
+            .send(
+                PC,
+                Request::get("/api/session").body(Body::empty()).unwrap(),
+            )
+            .await;
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(s.setup_allowed);
+
+        let (status, _, body) = h
+            .send(PC, json_post("/api/setup", r#"{"pin":"1234"}"#))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
 
     #[tokio::test]

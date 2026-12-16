@@ -84,7 +84,14 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
                 opts.listen
             )
         })?;
-    let local_url = format!("http://localhost:{}/", opts.listen.port());
+    // With the server listening on a single address, a browser on the PC
+    // has to use that one too; it then counts as the PC, since it connects
+    // from that address (see routes::is_local).
+    let local_url = if listen_ip.is_unspecified() || listen_ip.is_loopback() {
+        format!("http://localhost:{}/", opts.listen.port())
+    } else {
+        format!("http://{}/", opts.listen)
+    };
     log::info(format!("listening on {}", opts.listen));
     if let Some(url) = &lan_url {
         log::info(format!("on your phone, open {url}"));
@@ -99,7 +106,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     }
     axum::serve(
         listener,
-        routes::router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        routes::router(state).into_make_service_with_connect_info::<routes::Peer>(),
     )
     .await
     .context("serving")
