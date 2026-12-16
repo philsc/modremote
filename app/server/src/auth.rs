@@ -41,7 +41,7 @@ struct State {
     /// The file's modification time and size when `stored` was last read
     /// from it or written to it, or `None` if there was no file.
     seen: Option<Stamp>,
-    /// Wrong PINs in a row, forgotten once the last is [`LOCKOUT`] old.
+    /// Wrong PINs in a row, forgotten once the last is [`MAX_LOCKOUT`] old.
     failures: u32,
     last_failure: Option<Instant>,
     /// Lockouts since the last right PIN.
@@ -177,8 +177,10 @@ impl Auth {
             if local {
                 return Err(LoginError::WrongPin);
             }
-            // A rare typo shouldn't add up to a lockout over the weeks.
-            if state.last_failure.is_some_and(|t| now - t >= LOCKOUT) {
+            // A rare typo shouldn't add up to a lockout over the weeks. A
+            // shorter wait would let someone guess a few PINs at a time
+            // forever without being locked out.
+            if state.last_failure.is_some_and(|t| now - t >= MAX_LOCKOUT) {
                 state.failures = 0;
             }
             state.last_failure = Some(now);
@@ -468,10 +470,28 @@ mod tests {
         for _ in 0..MAX_FAILURES - 1 {
             assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
         }
-        let long_ago = Instant::now().checked_sub(LOCKOUT).unwrap();
+        let long_ago = Instant::now().checked_sub(MAX_LOCKOUT).unwrap();
         auth.state.lock().unwrap().last_failure = Some(long_ago);
         assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
         assert!(auth.login_remote("1234").is_ok());
+    }
+
+    #[test]
+    fn waiting_between_guesses_doesnt_avoid_the_lockout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::load(tmp.path().join("c.json")).unwrap();
+        auth.set_pin("1234").unwrap();
+        for _ in 0..MAX_FAILURES - 1 {
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
+        }
+        // As long as a lockout would have lasted, and then some.
+        let a_while_ago = Instant::now().checked_sub(LOCKOUT * 10).unwrap();
+        auth.state.lock().unwrap().last_failure = Some(a_while_ago);
+        assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
+        assert!(matches!(
+            auth.login_remote("1234"),
+            Err(LoginError::Locked(_))
+        ));
     }
 
     #[test]
