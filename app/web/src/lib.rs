@@ -32,28 +32,32 @@ impl Ctx {
     /// none (e.g. the server is restarting), this tries again every few
     /// seconds, and clears its own error once it gets one.
     fn fetch_session(self, retrying: bool) {
-        spawn_local(async move {
-            match api::get_json::<Session>("/api/session").await {
-                Ok(s) => {
-                    if retrying {
-                        self.error.set(None);
-                    }
-                    // An unchanged session would redraw the whole page.
-                    if self.session.get_untracked().as_ref() != Some(&s) {
-                        self.session.set(Some(s));
-                    }
+        spawn_local(self.load_session(retrying));
+    }
+
+    /// [`Ctx::fetch_session`], finishing once the session is loaded or the
+    /// request failed.
+    async fn load_session(self, retrying: bool) {
+        match api::get_json::<Session>("/api/session").await {
+            Ok(s) => {
+                if retrying {
+                    self.error.set(None);
                 }
-                Err(f) => {
-                    self.error.set(Some(f.message));
-                    if self.session.get_untracked().is_none() {
-                        set_timeout(
-                            move || self.fetch_session(true),
-                            std::time::Duration::from_secs(3),
-                        );
-                    }
+                // An unchanged session would redraw the whole page.
+                if self.session.get_untracked().as_ref() != Some(&s) {
+                    self.session.set(Some(s));
                 }
             }
-        });
+            Err(f) => {
+                self.error.set(Some(f.message));
+                if self.session.get_untracked().is_none() {
+                    set_timeout(
+                        move || self.fetch_session(true),
+                        std::time::Duration::from_secs(3),
+                    );
+                }
+            }
+        }
     }
 
     /// Shows `f`. A 401 means the session ended (the PIN was reset, or this
@@ -182,12 +186,24 @@ fn Setup(lan_url: Option<String>) -> impl IntoView {
 }
 
 /// On another device before a PIN is set. It checks again every few
-/// seconds, and moves on to the login once the PIN is set on the PC.
+/// seconds, and moves on to the login once the PIN is set on the PC. A
+/// tick is skipped while the last check is still under way, so a server
+/// that hangs doesn't pile up requests.
 #[component]
 fn NeedsSetup() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
+    let checking = StoredValue::new(false);
     let poll = set_interval_with_handle(
-        move || ctx.fetch_session(true),
+        move || {
+            if checking.try_get_value() != Some(false) {
+                return;
+            }
+            checking.set_value(true);
+            spawn_local(async move {
+                ctx.load_session(true).await;
+                checking.try_set_value(false);
+            });
+        },
         std::time::Duration::from_secs(3),
     )
     .ok();

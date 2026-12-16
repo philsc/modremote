@@ -217,7 +217,7 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
     if file.size() > MAX_UPLOAD_BYTES as f64 {
         return Err(too_big());
     }
-    let send = |replace: bool| {
+    let attempt = |replace: bool| {
         let file = file.clone();
         async move {
             let form = web_sys::FormData::new().map_err(js_failure)?;
@@ -236,7 +236,7 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
             .await
         }
     };
-    let result = match send(false).await {
+    let result = match attempt(false).await {
         Ok(r) => r,
         Err(f) if f.status == 409 && !f.conflicts.is_empty() => {
             let question = format!(
@@ -246,7 +246,7 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
             if !confirm(&question) {
                 return Ok(Some("Nothing was installed.".into()));
             }
-            send(true).await?
+            attempt(true).await?
         }
         Err(f) => return Err(f),
     };
