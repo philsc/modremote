@@ -111,10 +111,13 @@ fn install_from(
     }
 
     let mut conflicts = Vec::new();
+    // Each id that is installed, the old copies it backs up, and whether
+    // every one of its copies was disabled.
     let mut existing = Vec::new();
     // A folder can be a copy of two of the ids, one by its name and the
     // other by its mod.json. It's backed up once, by the first of them, so
-    // the second doesn't back up what the first just installed there.
+    // the second doesn't back up what the first just installed there. It
+    // still counts for where the second goes.
     let mut claimed = HashSet::new();
     for (id, _) in &mods {
         let copies = game.copies_of(id)?;
@@ -122,13 +125,12 @@ fn install_from(
             continue;
         }
         conflicts.push(id.clone());
+        let all_disabled = copies.iter().all(|(_, enabled)| !enabled);
         let copies: Vec<_> = copies
             .into_iter()
             .filter(|(path, _)| claimed.insert(path.clone()))
             .collect();
-        if !copies.is_empty() {
-            existing.push((id.clone(), copies));
-        }
+        existing.push((id.clone(), copies, all_disabled));
     }
     if !conflicts.is_empty() && !replace {
         return Err(InstallError::Conflicts(conflicts));
@@ -139,11 +141,13 @@ fn install_from(
         replaced: Vec::new(),
     };
     for (id, dir) in mods {
-        let old = existing
+        let (old, all_disabled) = existing
             .iter()
-            .find(|(old_id, _)| *old_id == id)
-            .map_or(&[][..], |(_, copies)| copies.as_slice());
-        let target_dir = if !old.is_empty() && old.iter().all(|(_, enabled)| !enabled) {
+            .find(|(old_id, _, _)| *old_id == id)
+            .map_or((&[][..], false), |(_, copies, all_disabled)| {
+                (copies.as_slice(), *all_disabled)
+            });
+        let target_dir = if all_disabled {
             game.disabled_dir()
         } else {
             game.enabled_dir()
@@ -582,6 +586,29 @@ mod tests {
             assert_eq!(found, [("aaa", Some("2.0.0")), ("zzz", Some("2.0.0"))]);
             assert_eq!(fs::read_dir(game.backup_dir()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_mod_whose_only_copy_another_id_backs_up_stays_disabled() {
+        let (_tmp, game) = game();
+        // The only copy of bbb is named after aaa, so aaa backs it up.
+        let old = game.disabled_dir().join("aaa");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("mod.json"), manifest("bbb", "1.0.0")).unwrap();
+
+        let zip = zip_of(&[
+            ("aaa/mod.json", &manifest("aaa", "2.0.0")),
+            ("bbb/mod.json", &manifest("bbb", "2.0.0")),
+        ]);
+        let r = install_zip(&game, zip, true).unwrap();
+        assert_eq!(r.replaced, ["aaa", "bbb"]);
+        let mods = game.list().unwrap();
+        let found: Vec<_> = mods
+            .iter()
+            .map(|m| (m.folder.as_str(), m.enabled))
+            .collect();
+        assert_eq!(found, [("aaa", false), ("bbb", false)]);
+        assert_eq!(fs::read_dir(game.backup_dir()).unwrap().count(), 1);
     }
 
     #[test]

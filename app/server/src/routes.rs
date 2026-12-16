@@ -363,11 +363,19 @@ async fn delete_mod(
     Path(folder): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_login(&state, &headers)?;
-    let _changes = state.changes.lock().await;
+    let changes = state.changes.clone().lock_owned().await;
     let game = require_stopped(&state).await?;
     game.locate(&folder)
         .map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    game.delete(&folder)?;
+    // Deleting a big mod takes a while, and its move may wait on Windows,
+    // so it runs as `set_enabled` does.
+    let game = game.clone();
+    tokio::task::spawn_blocking(move || {
+        let _changes = changes;
+        game.delete(&folder)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(StatusCode::NO_CONTENT)
 }
 

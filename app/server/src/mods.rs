@@ -60,8 +60,9 @@ impl Game {
         self.root.join("mods-backup")
     }
 
-    /// Where uploads are extracted before they are moved into place: on
-    /// the same filesystem as the mods, but not in a folder EML reads.
+    /// Where uploads are extracted before they are moved into place, and
+    /// deleted mods are moved before they are deleted: on the same
+    /// filesystem as the mods, but not in a folder EML reads.
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join(".modremote-staging")
     }
@@ -137,9 +138,26 @@ impl Game {
         rename(&from, &to).with_context(|| format!("moving {} to {}", from.display(), to.display()))
     }
 
+    /// Deletes the mod. It's first moved out of the mods folders, so that a
+    /// delete that stops partway, e.g. on a file Defender has open, can't
+    /// leave half a mod for EML to load. What can't be deleted stays in
+    /// [`Game::staging_dir`], which the next install empties.
     pub fn delete(&self, folder: &str) -> Result<()> {
         let (path, _) = self.locate(folder)?;
-        fs::remove_dir_all(&path).with_context(|| format!("deleting {}", path.display()))
+        let staging_root = self.staging_dir();
+        fs::create_dir_all(&staging_root)
+            .with_context(|| format!("creating {}", staging_root.display()))?;
+        let trash = tempfile::Builder::new()
+            .prefix("delete-")
+            .tempdir_in(&staging_root)
+            .context("creating a folder to delete from")?;
+        let moved = rename(&path, &trash.path().join(folder))
+            .with_context(|| format!("moving {} out of the way", path.display()));
+        if let Err(e) = trash.close() {
+            crate::log::info(format!("deleting {folder}: {e:#}"));
+        }
+        let _ = fs::remove_dir(&staging_root);
+        moved
     }
 }
 
@@ -350,6 +368,8 @@ pub(crate) mod tests {
         write_mod(&game.disabled_dir(), "a", "a", "A");
         game.delete("a").unwrap();
         assert!(game.list().unwrap().is_empty());
+        assert!(!game.disabled_dir().join("a").exists());
+        assert!(!game.staging_dir().exists());
         assert!(game.delete("a").is_err());
     }
 

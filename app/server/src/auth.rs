@@ -23,6 +23,12 @@ const MAX_LOCKOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Logged-in devices kept; the oldest are logged out beyond that.
 const MAX_SESSIONS: usize = 20;
 
+/// What config.json holds. The file is as secret as the PIN: the PIN is
+/// only a few digits, so its salted hash gives it away after a few
+/// thousand guesses; a slow hash would only stretch that from moments to
+/// hours. So don't reuse a PIN that guards something else. The online
+/// lockout is what protects the PIN, and the file is kept where only this
+/// user can read it (their profile on Windows, mode 0600 elsewhere).
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
     pin_salt: String,
@@ -313,7 +319,8 @@ mod tests {
         auth.logout(&first);
         assert!(!auth.check(&first) && auth.check(&second));
 
-        // The file has no PIN or token in it.
+        // The file has no PIN or token in it as such, though a short PIN
+        // can be guessed from its hash (see `Stored`).
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("1234") && !text.contains(&second));
 
