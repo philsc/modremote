@@ -10,8 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use modremote_core::{
-    ApiError, InstallResult, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status,
-    valid_pin,
+    ApiError, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo, PinRequest,
+    Session, Status, valid_pin,
 };
 use serde::Deserialize;
 
@@ -19,8 +19,6 @@ use crate::auth::{Auth, LoginError, SetupError};
 use crate::install::{self, InstallError};
 use crate::mods::Game;
 
-/// The biggest upload accepted.
-const MAX_UPLOAD_BYTES: usize = 512 << 20;
 const COOKIE: &str = "modremote_session";
 
 /// A file of the page, built into the binary.
@@ -56,7 +54,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}", delete(delete_mod))
         .route(
             "/api/upload",
-            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize)),
         );
     for asset in state.assets {
         router = router.route(
@@ -374,15 +372,29 @@ async fn upload(
     // lock below is the one that counts.
     require_stopped(&state).await?;
     let bad = |e: String| AppError::new(StatusCode::BAD_REQUEST, e);
+    // Mostly a bad form, but also a zip over the limit.
+    let form_error = |e: axum::extract::multipart::MultipartError| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::new(
+                e.status(),
+                format!(
+                    "the zip is too big: the limit is {} MiB",
+                    MAX_UPLOAD_BYTES >> 20
+                ),
+            )
+        } else {
+            bad(e.body_text())
+        }
+    };
 
     let mut zip = None;
-    while let Some(mut field) = form.next_field().await.map_err(|e| bad(e.body_text()))? {
+    while let Some(mut field) = form.next_field().await.map_err(form_error)? {
         if field.name() != Some("file") {
             continue;
         }
         let file = tempfile::tempfile().map_err(anyhow::Error::from)?;
         let mut file = tokio::fs::File::from_std(file);
-        while let Some(chunk) = field.chunk().await.map_err(|e| bad(e.body_text()))? {
+        while let Some(chunk) = field.chunk().await.map_err(form_error)? {
             file.write_all(&chunk).await.map_err(anyhow::Error::from)?;
         }
         file.flush().await.map_err(anyhow::Error::from)?;

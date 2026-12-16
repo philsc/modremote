@@ -41,7 +41,9 @@ struct State {
     /// The file's modification time and size when `stored` was last read
     /// from it or written to it, or `None` if there was no file.
     seen: Option<Stamp>,
+    /// Wrong PINs in a row, forgotten once the last is [`LOCKOUT`] old.
     failures: u32,
+    last_failure: Option<Instant>,
     /// Lockouts since the last right PIN.
     lockouts: u32,
     locked_until: Option<Instant>,
@@ -78,6 +80,7 @@ impl Auth {
                 stored,
                 seen,
                 failures: 0,
+                last_failure: None,
                 lockouts: 0,
                 locked_until: None,
             }),
@@ -174,6 +177,11 @@ impl Auth {
             if local {
                 return Err(LoginError::WrongPin);
             }
+            // A rare typo shouldn't add up to a lockout over the weeks.
+            if state.last_failure.is_some_and(|t| now - t >= LOCKOUT) {
+                state.failures = 0;
+            }
+            state.last_failure = Some(now);
             state.failures += 1;
             if state.failures >= MAX_FAILURES {
                 state.failures = 0;
@@ -450,6 +458,20 @@ mod tests {
             assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
         }
         assert!(matches!(auth.login_remote("1234"), Err(LoginError::Locked(s)) if s <= 61));
+    }
+
+    #[test]
+    fn old_wrong_pins_are_forgotten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::load(tmp.path().join("c.json")).unwrap();
+        auth.set_pin("1234").unwrap();
+        for _ in 0..MAX_FAILURES - 1 {
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
+        }
+        let long_ago = Instant::now().checked_sub(LOCKOUT).unwrap();
+        auth.state.lock().unwrap().last_failure = Some(long_ago);
+        assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
+        assert!(auth.login_remote("1234").is_ok());
     }
 
     #[test]
