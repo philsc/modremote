@@ -9,6 +9,7 @@ bazel_dep(name = "llvm", version = "0.8.24")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_rust_wasm_bindgen", version = "0.74.0")
 
 # The crate extension materializes the host's cargo and rustc (~800MB) on
 # every fresh output base unless MODULE.bazel.lock keeps its result. The
@@ -86,6 +87,7 @@ crate.from_cargo(
     manifests = [
         "//:Cargo.toml",
         "//app/core:Cargo.toml",
+        "//app/web:Cargo.toml",
     ],
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
@@ -101,3 +103,33 @@ crate.render_config(
     repositories = ["crates"],
 )
 use_repo(crate, "crates")
+
+# wasm_split_macros (via leptos) reads CARGO_MANIFEST_PATH, which cargo sets
+# and Bazel doesn't, to name a symbol uniquely per crate.
+crate.annotation(
+    crate = "wasm_split_helpers",
+    rustc_env = {"CARGO_MANIFEST_PATH": "wasm_split_helpers/Cargo.toml"},
+)
+
+# The prebuilt wasm-bindgen CLI, rather than rules_rust_wasm_bindgen's build
+# of it from source. Keep the version at the wasm-bindgen crate's in
+# Cargo.lock; the CLI refuses WebAssembly from any other.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "wasm_bindgen_cli",
+    build_file_content = """
+load("@bazel_skylib//rules:native_binary.bzl", "native_binary")
+
+native_binary(
+    name = "wasm_bindgen",
+    src = "wasm-bindgen",
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "3039f38f65fe237b640cf06a140c919ca8d717ec5012146d145d3f27bb4d6b28",
+    strip_prefix = "wasm-bindgen-0.2.121-x86_64-unknown-linux-musl",
+    urls = ["https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.121/wasm-bindgen-0.2.121-x86_64-unknown-linux-musl.tar.gz"],
+)
+
+register_toolchains("//tools/wasm_bindgen:toolchain")
