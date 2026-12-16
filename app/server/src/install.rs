@@ -2,11 +2,11 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use modremote_core::{InstallResult, valid_mod_id};
 
 use crate::mods::{Game, Manifest};
@@ -21,7 +21,15 @@ pub enum InstallError {
     /// Mods with these ids are already installed, and replacing them wasn't
     /// asked for.
     Conflicts(Vec<String>),
+    /// The zip isn't a mod that can be installed.
+    Invalid(anyhow::Error),
+    /// The PC couldn't do its part, e.g. write to the game's folder.
     Other(anyhow::Error),
+}
+
+/// Says the zip is at fault for `e`.
+fn invalid(e: impl Into<anyhow::Error>) -> InstallError {
+    InstallError::Invalid(e.into())
 }
 
 impl From<anyhow::Error> for InstallError {
@@ -79,24 +87,25 @@ fn install_from(
 
     let found = find_mods(staging)?;
     if found.is_empty() {
-        return Err(anyhow::anyhow!(
+        return Err(invalid(anyhow::anyhow!(
             "the zip has no mod.json in it, so it isn't an EML mod (Shroudtopia mods and EML itself can't be installed here)"
-        )
-        .into());
+        )));
     }
     let mut mods = Vec::new();
     let mut ids = HashSet::new();
     for dir in found {
-        let manifest = Manifest::read(&dir)?;
+        let manifest = Manifest::read(&dir).map_err(invalid)?;
         if !valid_mod_id(&manifest.id) {
-            return Err(
-                anyhow::anyhow!("{:?} in the zip isn't a valid mod id", manifest.id).into(),
-            );
+            return Err(invalid(anyhow::anyhow!(
+                "{:?} in the zip isn't a valid mod id",
+                manifest.id
+            )));
         }
         if !ids.insert(manifest.id.clone()) {
-            return Err(
-                anyhow::anyhow!("the zip has two mods with the id {:?}", manifest.id).into(),
-            );
+            return Err(invalid(anyhow::anyhow!(
+                "the zip has two mods with the id {:?}",
+                manifest.id
+            )));
         }
         mods.push((manifest.id, dir));
     }
@@ -203,19 +212,32 @@ fn back_up(game: &Game, id: &str, path: &Path) -> Result<PathBuf> {
 
 /// Extracts `zip` into `dest`, refusing entries that would land outside it,
 /// symlinks, and archives that are too big.
-fn extract(zip: impl Read + Seek, dest: &Path) -> Result<()> {
-    let mut archive = zip::ZipArchive::new(zip).context("the upload isn't a valid zip file")?;
+fn extract(zip: impl Read + Seek, dest: &Path) -> Result<(), InstallError> {
+    let mut archive = zip::ZipArchive::new(zip)
+        .context("the upload isn't a valid zip file")
+        .map_err(invalid)?;
     if archive.len() > MAX_ENTRIES {
-        bail!("the zip has more than {MAX_ENTRIES} files");
+        return Err(invalid(anyhow::anyhow!(
+            "the zip has more than {MAX_ENTRIES} files"
+        )));
     }
     let mut total = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).context("reading the zip")?;
+        let mut entry = archive
+            .by_index(i)
+            .context("reading the zip")
+            .map_err(invalid)?;
         let Some(rel) = entry.enclosed_name() else {
-            bail!("the zip has an unsafe path {:?}", entry.name());
+            return Err(invalid(anyhow::anyhow!(
+                "the zip has an unsafe path {:?}",
+                entry.name()
+            )));
         };
         if entry.is_symlink() {
-            bail!("the zip has a symlink {:?}", entry.name());
+            return Err(invalid(anyhow::anyhow!(
+                "the zip has a symlink {:?}",
+                entry.name()
+            )));
         }
         let path = dest.join(rel);
         if entry.is_dir() {
@@ -229,10 +251,26 @@ fn extract(zip: impl Read + Seek, dest: &Path) -> Result<()> {
             fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
         // The sizes in the zip's headers can lie, so count what comes out.
         let budget = MAX_EXTRACTED_BYTES - total;
-        let written = io::copy(&mut (&mut entry).take(budget + 1), &mut out)
-            .with_context(|| format!("extracting {}", entry.name()))?;
-        if written > budget {
-            bail!("the zip holds more than {} MiB", MAX_EXTRACTED_BYTES >> 20);
+        let mut written = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            // A read fails on a damaged zip, a write on a full disk.
+            let n = entry
+                .read(&mut buf)
+                .with_context(|| format!("extracting {}", entry.name()))
+                .map_err(invalid)?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > budget {
+                return Err(invalid(anyhow::anyhow!(
+                    "the zip holds more than {} MiB",
+                    MAX_EXTRACTED_BYTES >> 20
+                )));
+            }
+            out.write_all(&buf[..n])
+                .with_context(|| format!("writing {}", path.display()))?;
         }
         total += written;
     }
@@ -295,7 +333,14 @@ mod tests {
     fn other(r: Result<InstallResult, InstallError>) -> String {
         match r {
             Err(InstallError::Other(e)) => format!("{e:#}"),
-            r => panic!("expected an error, got {r:?}"),
+            r => panic!("expected an error of the PC's, got {r:?}"),
+        }
+    }
+
+    fn invalid(r: Result<InstallResult, InstallError>) -> String {
+        match r {
+            Err(InstallError::Invalid(e)) => format!("{e:#}"),
+            r => panic!("expected an error of the zip's, got {r:?}"),
         }
     }
 
@@ -457,7 +502,7 @@ mod tests {
     #[test]
     fn refuses_zips_without_mods() {
         let (_tmp, game) = game();
-        let e = other(install_zip(&game, zip_of(&[("dbghelp.dll", "MZ")]), false));
+        let e = invalid(install_zip(&game, zip_of(&[("dbghelp.dll", "MZ")]), false));
         assert!(e.contains("no mod.json"), "{e}");
         assert_eq!(fs::read_dir(game.enabled_dir()).unwrap().count(), 0);
     }
@@ -465,13 +510,13 @@ mod tests {
     #[test]
     fn refuses_bad_ids_and_duplicates() {
         let (_tmp, game) = game();
-        let e = other(install_zip(
+        let e = invalid(install_zip(
             &game,
             zip_of(&[("mod.json", &manifest("../x", "1"))]),
             false,
         ));
         assert!(e.contains("valid mod id"), "{e}");
-        let e = other(install_zip(
+        let e = invalid(install_zip(
             &game,
             zip_of(&[
                 ("a/mod.json", &manifest("x", "1")),
@@ -488,7 +533,7 @@ mod tests {
         let (tmp, game) = game();
         // ZipWriter refuses nothing, so it can write the evil names.
         for name in ["../evil.txt", "/abs/evil.txt", "a/../../evil.txt"] {
-            let e = other(install_zip(
+            let e = invalid(install_zip(
                 &game,
                 zip_of(&[(name, "x"), ("mod.json", &manifest("a", "1"))]),
                 false,
@@ -502,7 +547,7 @@ mod tests {
     #[test]
     fn refuses_garbage() {
         let (_tmp, game) = game();
-        let e = other(install_zip(
+        let e = invalid(install_zip(
             &game,
             Cursor::new(b"not a zip".to_vec()),
             false,

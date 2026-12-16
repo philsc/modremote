@@ -57,6 +57,13 @@ pub enum LoginError {
     NoPin,
 }
 
+#[derive(Debug)]
+pub enum SetupError {
+    /// A PIN is already set.
+    PinSet,
+    Other(anyhow::Error),
+}
+
 impl Auth {
     /// Loads the PIN and sessions from `path`, a JSON file, which needn't
     /// exist yet. When the file changes later, e.g. through `--reset-pin`,
@@ -104,10 +111,15 @@ impl Auth {
         self.lock().stored.pin_hash.is_empty()
     }
 
-    /// Sets a new PIN, which logs out every device, and returns a session
-    /// for the one that set it.
-    pub fn set_pin(&self, pin: &str) -> Result<String> {
+    /// Sets the PIN, if none is set yet, and returns a session for the
+    /// device that set it. Checking under the same lock as the change means
+    /// two devices setting it at once can't both succeed. `--reset-pin`
+    /// forgets the PIN, so that a new one can be set.
+    pub fn set_pin(&self, pin: &str) -> Result<String, SetupError> {
         let mut state = self.lock();
+        if !state.stored.pin_hash.is_empty() {
+            return Err(SetupError::PinSet);
+        }
         let salt = random_hex();
         let old = std::mem::replace(
             &mut state.stored,
@@ -122,7 +134,7 @@ impl Auth {
         // tried again.
         if let Err(e) = self.save(&mut state) {
             state.stored = old;
-            return Err(e);
+            return Err(SetupError::Other(e));
         }
         Ok(token)
     }
@@ -290,12 +302,13 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("1234") && !text.contains(&second));
 
-        // A new PIN logs everyone out.
-        let third = auth.set_pin("5678").unwrap();
-        assert!(!auth.check(&second) && auth.check(&third));
-
+        // Only a reset lets a new PIN be set, and it logs everyone out.
+        assert!(matches!(auth.set_pin("5678"), Err(SetupError::PinSet)));
+        assert!(auth.check(&second));
         Auth::reset(&path).unwrap();
-        assert!(auth.needs_setup() && !auth.check(&third));
+        assert!(auth.needs_setup() && !auth.check(&second));
+        let third = auth.set_pin("5678").unwrap();
+        assert!(auth.check(&third));
     }
 
     #[test]

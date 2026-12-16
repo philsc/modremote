@@ -62,7 +62,11 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         anyhow::anyhow!("{e:#} (run with --reset-pin to start over with a new PIN)")
     })?;
     let needs_setup = auth.needs_setup();
-    let lan_url = lan_ip().map(|ip| format!("http://{}:{}", ip, opts.listen.port()));
+    // Only an address the server listens on is any use to the phone.
+    let listen_ip = opts.listen.ip();
+    let lan_url = lan_ip()
+        .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
+        .map(|ip| format!("http://{}:{}", ip, opts.listen.port()));
     let state = Arc::new(routes::AppState {
         game: game_dir.map(mods::Game::new),
         auth,

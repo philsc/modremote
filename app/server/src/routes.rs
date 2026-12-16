@@ -15,7 +15,7 @@ use modremote_core::{
 };
 use serde::Deserialize;
 
-use crate::auth::{Auth, LoginError};
+use crate::auth::{Auth, LoginError, SetupError};
 use crate::install::{self, InstallError};
 use crate::mods::Game;
 
@@ -239,17 +239,17 @@ async fn setup(
             "the PIN can only be set from a browser on the PC that runs the server",
         ));
     }
-    if !state.auth.needs_setup() {
-        return Err(AppError::new(StatusCode::CONFLICT, "a PIN is already set"));
-    }
     if !valid_pin(&req.pin) {
         return Err(AppError::new(
             StatusCode::BAD_REQUEST,
             format!("the PIN must be {MIN_PIN_LEN} to {MAX_PIN_LEN} digits"),
         ));
     }
-    let token = state.auth.set_pin(&req.pin)?;
-    Ok((StatusCode::NO_CONTENT, with_cookie(&token)))
+    match state.auth.set_pin(&req.pin) {
+        Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
+        Err(SetupError::PinSet) => Err(AppError::new(StatusCode::CONFLICT, "a PIN is already set")),
+        Err(SetupError::Other(e)) => Err(e.into()),
+    }
 }
 
 async fn login(
@@ -410,7 +410,9 @@ async fn upload(
                 conflicts: ids,
             },
         )),
-        Err(InstallError::Other(e)) => Err(bad(format!("{e:#}"))),
+        Err(InstallError::Invalid(e)) => Err(bad(format!("{e:#}"))),
+        // Not the zip's fault, e.g. the game's folder can't be written.
+        Err(InstallError::Other(e)) => Err(e.into()),
     }
 }
 
