@@ -7,14 +7,18 @@
 # Run from the folder with the exe:
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-GameDir "D:\SteamLibrary\steamapps\common\Enshrouded"] [-Port 8787]
 # Running it again (e.g. to update) keeps the -GameDir and -Port of the
-# last run unless they are given again. -GameDir "" goes back to finding
-# the game through Steam.
+# last run unless they are given again. -FindGame goes back to finding the
+# game through Steam. (-GameDir "" can't do that: Windows PowerShell leaves
+# an empty argument out when it starts another program, here powershell.)
 param(
     [string]$Exe = (Join-Path $PSScriptRoot "modremote.exe"),
     [string]$GameDir = "",
+    [switch]$FindGame,
     [int]$Port = 8787
 )
 $ErrorActionPreference = "Stop"
+
+if ($FindGame -and $GameDir) { throw "Give either -GameDir or -FindGame, not both." }
 
 if (-not (Test-Path $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
 
@@ -34,7 +38,7 @@ if ($GameDir) {
     $GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
     if ($GameDir.EndsWith('\')) { $GameDir += '\' }
     $gameArg = " --game-dir `"$GameDir`""
-} elseif (-not $PSBoundParameters.ContainsKey("GameDir") -and $previous -match ' --game-dir ".*"') {
+} elseif (-not $FindGame -and $previous -match ' --game-dir ".*"') {
     # Already resolved and quoted by the run that wrote it.
     $gameArg = $Matches[0]
 }
