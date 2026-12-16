@@ -30,12 +30,12 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
 - You choose the PIN in a browser on the gaming PC itself. Setup is refused
   from any other device.
 - Each phone logs in once and stays logged in.
-- After 5 wrong PINs, logins are refused for a minute. Each time that
-  happens again the wait doubles, up to a day, until the right PIN is
-  entered. This counts every device's wrong PINs together, so if someone
-  else's keep you out, log in on the PC itself: the wait doesn't apply
-  there, and the right PIN ends it for everyone. Restarting the program
-  ends it too.
+- After 5 wrong PINs, each within a minute of the one before, logins are
+  refused for a minute. Each time that happens again the wait doubles, up
+  to a day, until the right PIN is entered. This counts every device's
+  wrong PINs together, so if someone else's keep you out, log in on the PC
+  itself: the wait doesn't apply there, and the right PIN ends it for
+  everyone. Restarting the program ends it too.
 - The page only answers when opened by the PC's IP address, or as
   `localhost` on the PC. Names like `my-pc.local` are refused, so that
   other web pages can't reach the server through a name of their own (DNS
@@ -43,10 +43,10 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
 - `modremote --reset-pin` forgets the PIN and logs out every device. A
   server that is already running picks that up; it needn't be stopped. On
   Windows the program isn't on the PATH and has no console, so run it as
-  below; it reports what it did in the log:
+  below, which waits for it to finish; it reports what it did in the log:
 
   ```powershell
-  & "$env:LOCALAPPDATA\modremote\modremote.exe" --reset-pin   # result in %APPDATA%\modremote\server.log
+  Start-Process -Wait "$env:LOCALAPPDATA\modremote\modremote.exe" --reset-pin   # result in %APPDATA%\modremote\server.log
   ```
 
 Don't forward the port to the internet: the page uses plain HTTP.
@@ -103,6 +103,10 @@ systemctl --user enable --now modremote
    ```
    WINEDLLOVERRIDES="dbghelp=native,builtin" %command%
    ```
+
+To update, run the `install` line for `modremote` again, then
+`systemctl --user restart modremote`: the service keeps running the old
+program until it restarts.
 
 ## Options
 

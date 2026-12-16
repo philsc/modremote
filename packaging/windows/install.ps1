@@ -57,7 +57,11 @@ if ($running) {
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
-Copy-Item -Force -LiteralPath $Exe -Destination $target
+# When -Exe is the installed copy itself, there's nothing to copy, and
+# Copy-Item would refuse to copy a file onto itself.
+if ((Resolve-Path -LiteralPath $Exe).ProviderPath -ne $target) {
+    Copy-Item -Force -LiteralPath $Exe -Destination $target
+}
 # A downloaded exe carries the Mark of the Web, which Copy-Item keeps. It
 # would make Windows ask before starting the unsigned exe, also at logon,
 # where nobody may see the prompt.
