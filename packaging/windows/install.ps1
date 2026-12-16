@@ -31,7 +31,7 @@ if ($GameDir) {
     # an absolute one. A trailing backslash (as in D:\) would escape the
     # closing quote of --game-dir "...", so it's doubled: "D:\\" reaches the
     # program as D:\.
-    $GameDir = (Resolve-Path -LiteralPath $GameDir).Path
+    $GameDir = (Resolve-Path -LiteralPath $GameDir).ProviderPath
     if ($GameDir.EndsWith('\')) { $GameDir += '\' }
     $gameArg = " --game-dir `"$GameDir`""
 } elseif (-not $PSBoundParameters.ContainsKey("GameDir") -and $previous -match ' --game-dir ".*"') {

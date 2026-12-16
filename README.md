@@ -17,7 +17,8 @@ Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
   doesn't read. EML has no list of enabled mods of its own.
 - **Uploading a mod you already have** (the same id in its `mod.json`,
   whatever its folder is called) asks before replacing it. The old copy goes
-  to `<game>/mods-backup/`.
+  to `<game>/mods-backup/`, which nothing clears out, so delete old copies
+  there once you don't need them.
 - **While Enshrouded is running**, changes are refused, because the game only
   reads mods when it starts.
 - **Shroudtopia mods** are not supported, and neither is installing EML itself.
