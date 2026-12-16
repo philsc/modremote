@@ -30,7 +30,7 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
 - You choose the PIN in a browser on the gaming PC itself. Setup is refused
   from any other device.
 - Each phone logs in once and stays logged in.
-- After 5 wrong PINs, each within a minute of the one before, logins are
+- After 5 wrong PINs, each within a day of the one before, logins are
   refused for a minute. Each time that happens again the wait doubles, up
   to a day, until the right PIN is entered. This counts every device's
   wrong PINs together, so if someone else's keep you out, log in on the PC
@@ -72,8 +72,8 @@ Don't forward the port to the internet: the page uses plain HTTP.
 3. The script:
    - copies the program to `%LOCALAPPDATA%\modremote`
    - starts it at every logon (with no window)
-   - lets the program through the firewall on **private** networks (it asks
-     for administrator rights for this)
+   - lets the program through the firewall on **private** networks, from
+     your local network only (it asks for administrator rights for this)
    - starts the program now
 4. A browser opens on the PC so you can choose a PIN. The page then shows the
    address to open on your phone, e.g. `http://192.168.0.29:8787`.

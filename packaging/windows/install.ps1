@@ -1,8 +1,8 @@
 # Installs modremote for the current Windows user:
 #   - copies modremote.exe to %LOCALAPPDATA%\modremote
 #   - starts it now, and at every logon through a Startup shortcut
-#   - lets it through Windows Firewall on private networks (asks for
-#     administrator rights once)
+#   - lets it through Windows Firewall from the local network, on private
+#     networks only (asks for administrator rights once)
 #
 # Run from the folder with the exe:
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-GameDir "D:\SteamLibrary\steamapps\common\Enshrouded"] [-Port 8787]
@@ -78,20 +78,25 @@ $link.Save()
 
 # The rule allows the program rather than a port, so it stays right when
 # the script runs again with another -Port. Each Windows user has their own
-# copy of the program, so each gets their own rule.
+# copy of the program, so each gets their own rule. It only lets in the
+# local network, so not a forwarded port or a VPN.
 $rule = "Mod Remote web page ($env:USERNAME)"
 function Test-FirewallRule {
-    $rules = Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue
-    if (-not $rules) { return $false }
-    return @($rules | Get-NetFirewallApplicationFilter).Program -contains $target
+    foreach ($r in @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) {
+        $program = ($r | Get-NetFirewallApplicationFilter).Program
+        $remote = @(($r | Get-NetFirewallAddressFilter).RemoteAddress)
+        if ($program -eq $target -and $remote -contains "LocalSubnet") { return $true }
+    }
+    return $false
 }
 if (-not (Test-FirewallRule)) {
-    Write-Host "Letting Mod Remote through the firewall on private networks (needs administrator rights)..."
+    Write-Host "Letting Mod Remote through the firewall from the local network (needs administrator rights)..."
     $name = $rule -replace "'", "''"
     $program = $target -replace "'", "''"
-    # A rule of that name for another path is replaced.
+    # A rule of that name for another path, or from an older install that
+    # let in any address, is replaced.
     $cmd = "Remove-NetFirewallRule -DisplayName '$name' -ErrorAction SilentlyContinue; " +
-        "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -Program '$program'"
+        "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -RemoteAddress LocalSubnet -Program '$program'"
     # Declining the prompt throws; a command that fails in the elevated
     # window doesn't, so look for the rule afterwards either way.
     try {
