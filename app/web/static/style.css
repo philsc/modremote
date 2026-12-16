@@ -223,6 +223,11 @@ button:disabled,
   width: 100%;
 }
 
+.upload input:focus-visible + .button {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .mods {
   list-style: none;
   margin: 0;

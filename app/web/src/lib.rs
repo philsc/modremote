@@ -109,9 +109,14 @@ fn App() -> impl IntoView {
             <h1>"Mod Remote" <span class="game">"Enshrouded"</span></h1>
             <Show when=move || ctx.session.get().is_some_and(|s| s.logged_in)>
                 <button class="link" on:click=move |_| {
+                    // Hides the mods first, which stops their polling, so a
+                    // poll can't take the logout for an ended session.
+                    ctx.session.set(None);
+                    ctx.error.set(None);
+                    ctx.notice.set(None);
                     spawn_local(async move {
                         if let Err(f) = api::post_empty("/api/logout").await {
-                            ctx.report(f);
+                            ctx.error.set(Some(f.message));
                         }
                         ctx.reload_session();
                     });
@@ -267,13 +272,25 @@ fn Manager() -> impl IntoView {
         }
         Ok::<(), Failure>(())
     };
-    // Fetches both again, and shows what went wrong.
-    let load = move || async move {
-        if let Err(f) = fetch().await {
-            ctx.report(f);
+    // False once the Manager is gone, e.g. after a logout. A request that
+    // was under way then is no news to the user.
+    let mounted = move || latest.try_get_value().is_some();
+    // Shows why a fetch failed. A 401 here doesn't mean a change was lost.
+    let fetch_failed = move |f: Failure| {
+        if !mounted() {
+            return;
+        }
+        if f.status == 401 {
+            ctx.logged_out("You were logged out. Log in again.");
+        } else {
+            ctx.error.set(Some(f.message));
         }
     };
-    spawn_local(load());
+    spawn_local(async move {
+        if let Err(f) = fetch().await {
+            fetch_failed(f);
+        }
+    });
     // The game may start or stop, and the mods may be changed from another
     // device or on the PC, at any time. A tick is skipped while the last
     // poll or a change is still under way.
@@ -289,10 +306,7 @@ fn Manager() -> impl IntoView {
                 polling.try_set_value(false);
                 match result {
                     Ok(()) => stale.set(false),
-                    // The user most likely hasn't just changed anything.
-                    Err(f) if f.status == 401 => {
-                        ctx.logged_out("You were logged out. Log in again.")
-                    }
+                    Err(f) if f.status == 401 => fetch_failed(f),
                     Err(_) => stale.set(true),
                 }
             })
@@ -319,15 +333,25 @@ fn Manager() -> impl IntoView {
         spawn_local(async move {
             let result = fut.await;
             // The note goes with the list it describes.
-            load().await;
+            let loaded = fetch().await;
             // Draws the cards again, so a switch that was flipped shows the
-            // mod's state even when `load` failed.
+            // mod's state even when the fetch failed.
             mods.update(|_| {});
-            match result {
-                Ok(notice) => ctx.notice.set(notice),
-                Err(f) => ctx.report(f),
-            }
             busy.set(false);
+            match result {
+                // The change's own error says more than the fetch's, which
+                // most likely failed the same way, so only it is shown.
+                Err(f) if f.status != 401 || mounted() => ctx.report(f),
+                Err(_) => {}
+                Ok(notice) => {
+                    if mounted() {
+                        ctx.notice.set(notice);
+                    }
+                    if let Err(f) = loaded {
+                        fetch_failed(f);
+                    }
+                }
+            }
         });
     };
 
