@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use modremote_core::{InstallResult, valid_mod_id};
+use modremote_core::{InstallResult, WINDOWS_RESERVED, valid_mod_id};
 
 use crate::mods::{Game, Manifest};
 
@@ -233,6 +233,7 @@ fn extract(zip: impl Read + Seek, dest: &Path) -> Result<(), InstallError> {
         )));
     }
     let mut total = 0u64;
+    let mut seen = Seen::default();
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -250,6 +251,7 @@ fn extract(zip: impl Read + Seek, dest: &Path) -> Result<(), InstallError> {
                 entry.name()
             )));
         }
+        seen.check(&rel, entry.is_dir()).map_err(invalid)?;
         let path = dest.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
@@ -286,6 +288,64 @@ fn extract(zip: impl Read + Seek, dest: &Path) -> Result<(), InstallError> {
         total += written;
     }
     Ok(())
+}
+
+/// The paths a zip's entries have made so far, in lower case, as Windows
+/// compares them.
+#[derive(Default)]
+struct Seen {
+    files: HashSet<String>,
+    folders: HashSet<String>,
+}
+
+impl Seen {
+    /// Refuses an entry that can't be extracted on Windows, where the game
+    /// runs, so that the zip gets the blame, not the PC: a name Windows
+    /// doesn't allow, or a file and a folder at the same path.
+    fn check(&mut self, rel: &Path, is_dir: bool) -> Result<()> {
+        let mut parts = Vec::new();
+        for c in rel.components() {
+            let Component::Normal(name) = c else {
+                anyhow::bail!("the zip has an unsafe path {:?}", rel.display().to_string());
+            };
+            let name = name.to_string_lossy();
+            let stem = name.split('.').next().unwrap_or_default().trim_end();
+            let bad = name.ends_with(['.', ' '])
+                || name.contains(['<', '>', ':', '"', '|', '?', '*', '\\'])
+                || name.chars().any(char::is_control)
+                || WINDOWS_RESERVED.contains(&stem.to_ascii_lowercase().as_str());
+            if bad {
+                anyhow::bail!("the zip has a name Windows doesn't allow: {name:?}");
+            }
+            parts.push(name.to_lowercase());
+        }
+        let clash = || {
+            anyhow::anyhow!(
+                "the zip has a file and a folder both at {:?}",
+                rel.display().to_string()
+            )
+        };
+        for n in 1..parts.len() {
+            let folder = parts[..n].join("/");
+            if self.files.contains(&folder) {
+                return Err(clash());
+            }
+            self.folders.insert(folder);
+        }
+        let path = parts.join("/");
+        if is_dir {
+            if self.files.contains(&path) {
+                return Err(clash());
+            }
+            self.folders.insert(path);
+        } else {
+            if self.folders.contains(&path) {
+                return Err(clash());
+            }
+            self.files.insert(path);
+        }
+        Ok(())
+    }
 }
 
 /// The folders under `root` with a `mod.json`, leaving out any inside
@@ -586,6 +646,46 @@ mod tests {
         }
         assert!(!tmp.path().join("evil.txt").exists());
         assert!(!game.root.join("mods/evil.txt").exists());
+    }
+
+    #[test]
+    fn refuses_names_windows_doesnt_allow() {
+        let (_tmp, game) = game();
+        for name in [
+            "a:b.txt",
+            "aux.txt",
+            "Con",
+            "x/nul/y.txt",
+            "dot.",
+            "space ",
+            "q?.txt",
+        ] {
+            let e = invalid(install_zip(
+                &game,
+                zip_of(&[(name, "x"), ("mod.json", &manifest("a", "1"))]),
+                false,
+            ));
+            assert!(e.contains("Windows doesn't allow"), "{name}: {e}");
+        }
+        // Only the part before the first dot counts.
+        install_zip(
+            &game,
+            zip_of(&[("auxiliary.txt", "x"), ("mod.json", &manifest("a", "1"))]),
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn refuses_a_file_and_a_folder_at_one_path() {
+        let (_tmp, game) = game();
+        for names in [["a", "a/b"], ["a/b", "a"], ["A/b", "a"]] {
+            let m = manifest("a", "1");
+            let mut files: Vec<_> = names.iter().map(|n| (*n, "x")).collect();
+            files.push(("mod.json", &m));
+            let e = invalid(install_zip(&game, zip_of(&files), false));
+            assert!(e.contains("a file and a folder"), "{names:?}: {e}");
+        }
     }
 
     #[test]

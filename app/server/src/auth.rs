@@ -136,6 +136,11 @@ impl Auth {
             state.stored = old;
             return Err(SetupError::Other(e));
         }
+        // Wrong guesses at the old PIN say nothing about the new one, so
+        // they don't keep anyone locked out.
+        state.failures = 0;
+        state.lockouts = 0;
+        state.locked_until = None;
         Ok(token)
     }
 
@@ -380,6 +385,29 @@ mod tests {
         assert!(auth.login("1234", true).is_ok());
         // That ends the lockout for everyone.
         assert!(auth.login_remote("1234").is_ok());
+    }
+
+    #[test]
+    fn a_new_pin_ends_the_lockout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.json");
+        let auth = Auth::load(&path).unwrap();
+        auth.set_pin("1234").unwrap();
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
+        }
+        assert!(matches!(
+            auth.login_remote("1234"),
+            Err(LoginError::Locked(_))
+        ));
+        Auth::reset(&path).unwrap();
+        auth.set_pin("5678").unwrap();
+        assert!(auth.login_remote("5678").is_ok());
+        // Nor is the next lockout any longer.
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(auth.login_remote("0000"), Err(LoginError::WrongPin));
+        }
+        assert!(matches!(auth.login_remote("5678"), Err(LoginError::Locked(s)) if s <= 61));
     }
 
     #[test]
