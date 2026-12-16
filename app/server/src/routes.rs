@@ -1,0 +1,988 @@
+//! The HTTP API and the page's files.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::serve::IncomingStream;
+use axum::{Json, Router};
+use modremote_core::{
+    ApiError, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo, PinRequest,
+    Session, Status, valid_pin,
+};
+use serde::Deserialize;
+
+use crate::auth::{Auth, LoginError, SetupError};
+use crate::install::{self, InstallError};
+use crate::mods::Game;
+
+const COOKIE: &str = "modremote_session";
+
+/// The most an upload's body may be: the zip, plus room for the multipart
+/// boundaries and headers around it, so that every zip the page lets
+/// through (up to [`MAX_UPLOAD_BYTES`]) fits.
+const MAX_UPLOAD_BODY: usize = MAX_UPLOAD_BYTES as usize + (64 << 10);
+
+/// A file of the page, built into the binary.
+pub struct Asset {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub bytes: &'static [u8],
+}
+
+pub struct AppState {
+    /// None if the game's folder wasn't found.
+    pub game: Option<Game>,
+    pub auth: Auth,
+    pub assets: &'static [Asset],
+    /// The address phones reach the server at, shown on the PC.
+    pub lan_url: Option<String>,
+    /// Whether the game is running. Tests replace the real check.
+    pub game_running: fn() -> bool,
+    /// Held while mods are changed, so that changes don't interleave.
+    pub changes: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let mut router = Router::new()
+        .route("/api/session", get(session))
+        .route("/api/setup", post(setup))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/status", get(status))
+        .route("/api/mods", get(list_mods))
+        .route("/api/mods/{folder}/enable", post(enable))
+        .route("/api/mods/{folder}/disable", post(disable))
+        .route("/api/mods/{folder}", delete(delete_mod))
+        .route(
+            "/api/upload",
+            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
+        );
+    for asset in state.assets {
+        router = router.route(
+            asset.path,
+            get(move || async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, asset.content_type),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    asset.bytes,
+                )
+            }),
+        );
+    }
+    router
+        .with_state(state)
+        .layer(middleware::from_fn(check_host))
+}
+
+/// Refuses requests for any host but `localhost` or an IP address, which
+/// is how the page is opened. Otherwise a web page the user visits could
+/// point its own name at 127.0.0.1 (DNS rebinding) and send requests that
+/// look as if they came from the PC, e.g. to set the PIN.
+///
+/// Also refuses changes sent from another origin. `SameSite` cookies ignore
+/// the port, so a page served by another program on the same address would
+/// otherwise get to send the session cookie with an upload or a delete,
+/// which need no CORS preflight.
+async fn check_host(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<Authority>().ok())
+        .or_else(|| req.uri().authority().cloned());
+    let Some(host) = host.filter(|h| host_allowed(h.host())) else {
+        return AppError::new(
+            StatusCode::FORBIDDEN,
+            "open the page by the PC's IP address or as localhost",
+        )
+        .into_response();
+    };
+    let reads = req.method() == Method::GET || req.method() == Method::HEAD;
+    if !reads && !origin_matches(req.headers(), &host) {
+        return AppError::new(
+            StatusCode::FORBIDDEN,
+            "changes are only accepted from this server's own page",
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+/// Whether the request has no `Origin` (it isn't from a browser) or one
+/// for `host`.
+fn origin_matches(headers: &HeaderMap, host: &Authority) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    origin
+        .to_str()
+        .ok()
+        .and_then(|o| o.parse::<axum::http::Uri>().ok())
+        .and_then(|o| o.authority().cloned())
+        .is_some_and(|o| o.as_str().eq_ignore_ascii_case(host.as_str()))
+}
+
+fn host_allowed(host: &str) -> bool {
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || ip.parse::<std::net::IpAddr>().is_ok()
+}
+
+pub struct AppError(StatusCode, ApiError);
+
+impl AppError {
+    fn new(status: StatusCode, error: impl Into<String>) -> Self {
+        AppError(
+            status,
+            ApiError {
+                error: error.into(),
+                conflicts: Vec::new(),
+            },
+        )
+    }
+}
+
+impl From<anyhow::Error> for AppError {
+    fn from(e: anyhow::Error) -> Self {
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, AppError>;
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+fn logged_in(state: &AppState, headers: &HeaderMap) -> bool {
+    session_token(headers).is_some_and(|t| state.auth.check(t))
+}
+
+fn require_login(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    if logged_in(state, headers) {
+        Ok(())
+    } else {
+        Err(AppError::new(StatusCode::UNAUTHORIZED, "log in first"))
+    }
+}
+
+fn require_game(state: &AppState) -> ApiResult<&Game> {
+    state.game.as_ref().ok_or_else(|| {
+        AppError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the Enshrouded folder wasn't found; start the server with --game-dir <folder>",
+        )
+    })
+}
+
+/// Checks that mods may be changed now, and returns the game to change
+/// them in.
+async fn require_stopped(state: &AppState) -> ApiResult<&Game> {
+    let game = require_game(state)?;
+    let check = state.game_running;
+    // If the check itself fails, nothing is changed: the game might be
+    // loading the mods.
+    let running = tokio::task::spawn_blocking(check)
+        .await
+        .map_err(|e| anyhow::Error::from(e).context("checking whether Enshrouded is running"))?;
+    if running {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "Enshrouded is running. It only reads mods when it starts, so quit it first.",
+        ));
+    }
+    Ok(game)
+}
+
+fn with_cookie(token: &str) -> [(header::HeaderName, HeaderValue); 1] {
+    let cookie = format!("{COOKIE}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict");
+    [(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).expect("hex token"),
+    )]
+}
+
+/// Both ends of a connection.
+#[derive(Clone, Copy, Debug)]
+pub struct Peer {
+    /// The client's address.
+    pub remote: SocketAddr,
+    /// The server's address the client connected to.
+    pub local: SocketAddr,
+}
+
+impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        let remote = *stream.remote_addr();
+        Peer {
+            remote,
+            // Only fails on a closed socket. No client connects from the
+            // unspecified address, so the client then counts as the PC
+            // only over loopback.
+            local: stream
+                .io()
+                .local_addr()
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0))),
+        }
+    }
+}
+
+/// Whether the client runs on this PC: it connected over loopback, or from
+/// the very address it connected to (e.g. a browser on the PC opening the
+/// PC's LAN address, when the server listens only there). A TCP client
+/// can't fake its address, since it has to finish the handshake.
+fn is_local(peer: Peer) -> bool {
+    let remote = peer.remote.ip().to_canonical();
+    remote.is_loopback() || remote == peer.local.ip().to_canonical()
+}
+
+async fn session(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> Json<Session> {
+    let local = is_local(peer);
+    Json(Session {
+        logged_in: logged_in(&state, &headers),
+        needs_setup: state.auth.needs_setup(),
+        setup_allowed: local,
+        lan_url: if local { state.lan_url.clone() } else { None },
+    })
+}
+
+async fn setup(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Json(req): Json<PinRequest>,
+) -> ApiResult<impl IntoResponse> {
+    if !is_local(peer) {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            "the PIN can only be set from a browser on the PC that runs the server",
+        ));
+    }
+    if !valid_pin(&req.pin) {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("the PIN must be {MIN_PIN_LEN} to {MAX_PIN_LEN} digits"),
+        ));
+    }
+    match state.auth.set_pin(&req.pin) {
+        Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
+        Err(SetupError::PinSet) => Err(AppError::new(StatusCode::CONFLICT, "a PIN is already set")),
+        Err(SetupError::Other(e)) => Err(e.into()),
+    }
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Json(req): Json<PinRequest>,
+) -> ApiResult<impl IntoResponse> {
+    match state.auth.login(&req.pin, is_local(peer)) {
+        Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
+        Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
+        Err(LoginError::Locked(secs)) => Err(AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "too many wrong PINs; try again in {}, or log in on the PC that runs the server",
+                wait_text(secs)
+            ),
+        )),
+        Err(LoginError::NoPin) => Err(AppError::new(
+            StatusCode::CONFLICT,
+            "no PIN is set yet; open the page on the PC that runs the server to set one",
+        )),
+    }
+}
+
+/// `secs` in words, rounded up to the unit that suits it.
+fn wait_text(secs: u64) -> String {
+    match secs {
+        0..120 => format!("{secs} seconds"),
+        120..7200 => format!("{} minutes", secs.div_ceil(60)),
+        _ => format!("{} hours", secs.div_ceil(3600)),
+    }
+}
+
+async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(token) = session_token(&headers) {
+        state.auth.logout(token);
+    }
+    let cookie = format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)])
+}
+
+async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Json<Status>> {
+    require_login(&state, &headers)?;
+    let check = state.game_running;
+    Ok(Json(Status {
+        game_dir: state.game.as_ref().map(|g| g.root.display().to_string()),
+        eml_installed: state.game.as_ref().is_some_and(Game::eml_installed),
+        game_running: tokio::task::spawn_blocking(check).await.unwrap_or(false),
+    }))
+}
+
+async fn list_mods(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<ModInfo>>> {
+    require_login(&state, &headers)?;
+    Ok(Json(require_game(&state)?.list()?))
+}
+
+async fn set_enabled(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    folder: String,
+    enable: bool,
+) -> ApiResult<StatusCode> {
+    require_login(&state, &headers)?;
+    let changes = state.changes.clone().lock_owned().await;
+    let game = require_stopped(&state).await?;
+    game.locate(&folder)
+        .map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    // A rename may wait a moment on Windows (see `mods::rename`). As with
+    // an upload, the lock goes with the move, which goes on even if the
+    // client goes away.
+    let game = game.clone();
+    tokio::task::spawn_blocking(move || {
+        let _changes = changes;
+        game.set_enabled(&folder, enable)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn enable(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(folder): Path<String>,
+) -> ApiResult<StatusCode> {
+    set_enabled(state, headers, folder, true).await
+}
+
+async fn disable(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(folder): Path<String>,
+) -> ApiResult<StatusCode> {
+    set_enabled(state, headers, folder, false).await
+}
+
+async fn delete_mod(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(folder): Path<String>,
+) -> ApiResult<StatusCode> {
+    require_login(&state, &headers)?;
+    let changes = state.changes.clone().lock_owned().await;
+    let game = require_stopped(&state).await?;
+    game.locate(&folder)
+        .map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    // Deleting a big mod takes a while, and its move may wait on Windows,
+    // so it runs as `set_enabled` does.
+    let game = game.clone();
+    tokio::task::spawn_blocking(move || {
+        let _changes = changes;
+        game.delete(&folder)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    #[serde(default)]
+    replace: bool,
+}
+
+/// Installs the zip in the form's `file` field.
+async fn upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<UploadQuery>,
+    mut form: Multipart,
+) -> ApiResult<Json<InstallResult>> {
+    use tokio::io::AsyncWriteExt as _;
+
+    require_login(&state, &headers)?;
+    // Fails fast instead of after the whole upload. The check under the
+    // lock below is the one that counts.
+    require_stopped(&state).await?;
+    let bad = |e: String| AppError::new(StatusCode::BAD_REQUEST, e);
+    // Mostly a bad form, but also a zip over the limit.
+    let form_error = |e: axum::extract::multipart::MultipartError| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::new(
+                e.status(),
+                format!(
+                    "the zip is too big: the limit is {} MiB",
+                    MAX_UPLOAD_BYTES >> 20
+                ),
+            )
+        } else {
+            bad(e.body_text())
+        }
+    };
+
+    let mut zip = None;
+    while let Some(mut field) = form.next_field().await.map_err(form_error)? {
+        if field.name() != Some("file") {
+            continue;
+        }
+        let file = tempfile::tempfile().map_err(anyhow::Error::from)?;
+        let mut file = tokio::fs::File::from_std(file);
+        while let Some(chunk) = field.chunk().await.map_err(form_error)? {
+            file.write_all(&chunk).await.map_err(anyhow::Error::from)?;
+        }
+        file.flush().await.map_err(anyhow::Error::from)?;
+        zip = Some(file.into_std().await);
+    }
+    let mut zip = zip.ok_or_else(|| bad("the form has no file".into()))?;
+    std::io::Seek::rewind(&mut zip).map_err(anyhow::Error::from)?;
+
+    // The install goes on even if the client goes away and this handler is
+    // dropped, so the lock goes with it rather than staying here.
+    let changes = state.changes.clone().lock_owned().await;
+    let game = require_stopped(&state).await?.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _changes = changes;
+        install::install_zip(&game, zip, query.replace)
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
+    match result {
+        Ok(r) => Ok(Json(r)),
+        Err(InstallError::Conflicts(ids)) => Err(AppError(
+            StatusCode::CONFLICT,
+            ApiError {
+                error: format!("already installed: {}", ids.join(", ")),
+                conflicts: ids,
+            },
+        )),
+        Err(InstallError::Invalid(e)) => Err(bad(format!("{e:#}"))),
+        // Not the zip's fault, e.g. the game's folder can't be written.
+        Err(InstallError::Other(e)) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write as _};
+
+    use axum::body::{Body, to_bytes};
+    use axum::extract::connect_info::MockConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::mods::tests::write_mod;
+
+    struct Harness {
+        _tmp: tempfile::TempDir,
+        game: Game,
+        state: Arc<AppState>,
+    }
+
+    fn harness(running: fn() -> bool) -> Harness {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = Game::new(tmp.path().join("game"));
+        std::fs::create_dir_all(&game.root).unwrap();
+        static ASSETS: &[Asset] = &[Asset {
+            path: "/",
+            content_type: "text/html",
+            bytes: b"<html>",
+        }];
+        let state = Arc::new(AppState {
+            game: Some(game.clone()),
+            auth: Auth::load(tmp.path().join("config.json")).unwrap(),
+            assets: ASSETS,
+            lan_url: Some("http://192.168.1.2:8787".into()),
+            game_running: running,
+            changes: Default::default(),
+        });
+        Harness {
+            _tmp: tmp,
+            game,
+            state,
+        }
+    }
+
+    impl Harness {
+        /// Sends a request from `from`, with `cookie` if given.
+        async fn send(&self, from: [u8; 4], req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+            let mut req = req;
+            if !req.headers().contains_key(header::HOST) {
+                let host = if from == LOCAL {
+                    "localhost:8787"
+                } else {
+                    "192.168.1.2:8787"
+                };
+                req.headers_mut()
+                    .insert(header::HOST, HeaderValue::from_static(host));
+            }
+            let app = router(self.state.clone()).layer(MockConnectInfo(Peer {
+                remote: SocketAddr::from((from, 50000)),
+                local: SocketAddr::from((if from == LOCAL { LOCAL } else { PC }, 8787)),
+            }));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, headers, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        /// Sets up a PIN from the PC and returns the session cookie.
+        async fn log_in(&self) -> String {
+            let (status, headers, body) = self
+                .send(LOCAL, json_post("/api/setup", r#"{"pin":"1234"}"#))
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            cookie_of(&headers)
+        }
+    }
+
+    const LOCAL: [u8; 4] = [127, 0, 0, 1];
+    const PHONE: [u8; 4] = [192, 168, 1, 50];
+    /// The PC's LAN address, which a browser on the PC can connect from too.
+    const PC: [u8; 4] = [192, 168, 1, 2];
+
+    fn json_post(uri: &str, body: &str) -> Request<Body> {
+        Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    fn with(cookie: &str, mut req: Request<Body>) -> Request<Body> {
+        req.headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        req
+    }
+
+    fn cookie_of(headers: &HeaderMap) -> String {
+        let set = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    fn upload_req(uri: &str, zip: Vec<u8>) -> Request<Body> {
+        let boundary = "XyZ";
+        let mut body = Vec::new();
+        write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"m.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+        )
+        .unwrap();
+        body.extend(zip);
+        write!(body, "\r\n--{boundary}--\r\n").unwrap();
+        Request::post(uri)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn mod_zip(id: &str, version: &str) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        w.start_file(
+            format!("{id}/mod.json"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        write!(
+            w,
+            r#"{{"id":"{id}","name":"{id}","version":"{version}","capabilities":["patch"]}}"#
+        )
+        .unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn serves_the_page() {
+        let h = harness(|| false);
+        let (status, headers, body) = h
+            .send(PHONE, Request::get("/").body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html");
+        assert_eq!(body, "<html>");
+    }
+
+    #[tokio::test]
+    async fn only_the_pc_sets_the_pin() {
+        let h = harness(|| false);
+        let get = || Request::get("/api/session").body(Body::empty()).unwrap();
+
+        let (_, _, body) = h.send(PHONE, get()).await;
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(s.needs_setup && !s.setup_allowed && !s.logged_in && s.lan_url.is_none());
+
+        let (status, _, _) = h
+            .send(PHONE, json_post("/api/setup", r#"{"pin":"1234"}"#))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (_, _, body) = h.send(LOCAL, get()).await;
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(s.setup_allowed);
+        assert_eq!(s.lan_url.as_deref(), Some("http://192.168.1.2:8787"));
+
+        let (status, _, _) = h
+            .send(LOCAL, json_post("/api/setup", r#"{"pin":"12"}"#))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let cookie = h.log_in().await;
+        let (_, _, body) = h.send(LOCAL, with(&cookie, get())).await;
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(s.logged_in && !s.needs_setup);
+
+        // Only once.
+        let (status, _, _) = h
+            .send(LOCAL, json_post("/api/setup", r#"{"pin":"9999"}"#))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// With --listen on the PC's LAN address only, the PC's browser
+    /// connects from that address, not loopback.
+    #[tokio::test]
+    async fn the_pc_sets_the_pin_through_its_lan_address() {
+        let h = harness(|| false);
+        let (_, _, body) = h
+            .send(
+                PC,
+                Request::get("/api/session").body(Body::empty()).unwrap(),
+            )
+            .await;
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(s.setup_allowed);
+
+        let (status, _, body) = h
+            .send(PC, json_post("/api/setup", r#"{"pin":"1234"}"#))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn refuses_other_hosts() {
+        let h = harness(|| false);
+        // A page whose name was pointed at 127.0.0.1 can't set the PIN.
+        for host in [
+            "evil.example:8787",
+            "evil.example",
+            "localhost.evil.example:8787",
+        ] {
+            let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
+        }
+        assert!(h.state.auth.needs_setup());
+
+        for host in [
+            "localhost:8787",
+            "LOCALHOST",
+            "127.0.0.1:8787",
+            "[::1]:8787",
+            "192.168.1.2",
+        ] {
+            let mut req = Request::get("/api/session").body(Body::empty()).unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::OK, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_changes_from_other_origins() {
+        let h = harness(|| false);
+        let cookie = h.log_in().await;
+        std::fs::create_dir_all(h.game.enabled_dir().join("bags")).unwrap();
+        // A page served by another program on the same address.
+        for origin in ["http://localhost:3000", "null", "http://evil.example"] {
+            let mut req = with(
+                &cookie,
+                Request::delete("/api/mods/bags")
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            req.headers_mut()
+                .insert(header::ORIGIN, HeaderValue::from_static(origin));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        }
+        assert!(h.game.enabled_dir().join("bags").is_dir());
+
+        // The page itself, and reads from anywhere.
+        let mut req = Request::get("/api/mods").body(Body::empty()).unwrap();
+        req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:3000"),
+        );
+        let (status, _, _) = h.send(LOCAL, with(&cookie, req)).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut req = with(
+            &cookie,
+            Request::delete("/api/mods/bags")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://LOCALHOST:8787"),
+        );
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[test]
+    fn says_how_long_to_wait() {
+        assert_eq!(wait_text(61), "61 seconds");
+        assert_eq!(wait_text(121), "3 minutes");
+        assert_eq!(wait_text(86400), "24 hours");
+    }
+
+    #[tokio::test]
+    async fn the_phone_logs_in_with_the_pin() {
+        let h = harness(|| false);
+        h.log_in().await;
+        let (status, _, _) = h
+            .send(PHONE, json_post("/api/login", r#"{"pin":"0000"}"#))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, headers, _) = h
+            .send(PHONE, json_post("/api/login", r#"{"pin":"1234"}"#))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+            "{set}"
+        );
+        let cookie = cookie_of(&headers);
+
+        let (status, _, _) = h
+            .send(
+                PHONE,
+                with(
+                    &cookie,
+                    Request::get("/api/mods").body(Body::empty()).unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        h.send(
+            PHONE,
+            with(
+                &cookie,
+                Request::post("/api/logout").body(Body::empty()).unwrap(),
+            ),
+        )
+        .await;
+        let (status, _, _) = h
+            .send(
+                PHONE,
+                with(
+                    &cookie,
+                    Request::get("/api/mods").body(Body::empty()).unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn everything_else_needs_a_session() {
+        let h = harness(|| false);
+        h.log_in().await;
+        write_mod(&h.game.enabled_dir(), "a", "a", "A");
+        let reqs = [
+            Request::get("/api/status").body(Body::empty()).unwrap(),
+            Request::get("/api/mods").body(Body::empty()).unwrap(),
+            Request::post("/api/mods/a/disable")
+                .body(Body::empty())
+                .unwrap(),
+            Request::post("/api/mods/a/enable")
+                .body(Body::empty())
+                .unwrap(),
+            Request::delete("/api/mods/a").body(Body::empty()).unwrap(),
+            upload_req("/api/upload", mod_zip("b", "1")),
+        ];
+        for req in reqs {
+            let uri = req.uri().clone();
+            let (status, _, _) = h.send(PHONE, with("modremote_session=forged", req)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        assert!(h.game.enabled_dir().join("a").is_dir());
+        assert!(!h.game.enabled_dir().join("b").exists());
+    }
+
+    #[tokio::test]
+    async fn manages_mods() {
+        let h = harness(|| false);
+        let c = h.log_in().await;
+        let mods = async || -> Vec<ModInfo> {
+            let (_, _, body) = h
+                .send(
+                    PHONE,
+                    with(&c, Request::get("/api/mods").body(Body::empty()).unwrap()),
+                )
+                .await;
+            serde_json::from_str(&body).unwrap()
+        };
+
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(&c, upload_req("/api/upload", mod_zip("bags", "1.0"))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: InstallResult = serde_json::from_str(&body).unwrap();
+        assert_eq!(r.installed, ["bags"]);
+        assert!(mods().await[0].enabled);
+
+        let (status, _, _) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::post("/api/mods/bags/disable")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!mods().await[0].enabled);
+
+        // The same id again needs ?replace=true.
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(&c, upload_req("/api/upload", mod_zip("bags", "2.0"))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let e: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(e.conflicts, ["bags"]);
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    upload_req("/api/upload?replace=true", mod_zip("bags", "2.0")),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(mods().await[0].version.as_deref(), Some("2.0"));
+
+        let (status, _, _) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::delete("/api/mods/bags")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(mods().await.is_empty());
+
+        let (status, _, _) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::delete("/api/mods/bags")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::delete("/api/mods/..").body(Body::empty()).unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, body) = h
+            .send(PHONE, with(&c, upload_req("/api/upload", b"junk".to_vec())))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    #[tokio::test]
+    async fn refuses_changes_while_the_game_runs() {
+        let h = harness(|| true);
+        let c = h.log_in().await;
+        write_mod(&h.game.enabled_dir(), "a", "a", "A");
+
+        let (_, _, body) = h
+            .send(
+                PHONE,
+                with(&c, Request::get("/api/status").body(Body::empty()).unwrap()),
+            )
+            .await;
+        let s: Status = serde_json::from_str(&body).unwrap();
+        assert!(s.game_running && !s.eml_installed);
+
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::post("/api/mods/a/disable")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("quit it first"), "{body}");
+        let (status, _, _) = h
+            .send(
+                PHONE,
+                with(&c, upload_req("/api/upload", mod_zip("b", "1"))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(h.game.enabled_dir().join("a").is_dir());
+    }
+}

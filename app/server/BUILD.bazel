@@ -1,0 +1,50 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+WEB_FILES = {
+    "MODREMOTE_INDEX_HTML": "//app/web:static/index.html",
+    "MODREMOTE_STYLE_CSS": "//app/web:static/style.css",
+    "MODREMOTE_FAVICON_SVG": "//app/web:static/favicon.svg",
+    "MODREMOTE_WEB_JS": "//app/web:modremote_web.js",
+    "MODREMOTE_WEB_WASM": "//app/web:modremote_web_bg.wasm",
+}
+
+# The server's logic. It doesn't need the web page's files, so it compiles
+# while the page's WebAssembly does.
+rust_library(
+    name = "server_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "modremote_server",
+    deps = all_crate_deps(normal = True) + ["//app/core"],
+)
+
+# The server with the web page's files built in: the one file to install.
+#   Linux:   bazel build -c opt //app/server
+#   Windows: bazel build -c opt --config=windows //app/server
+rust_binary(
+    name = "server",
+    srcs = ["src/main.rs"],
+    compile_data = WEB_FILES.values(),
+    crate_name = "modremote",
+    # rules_rust makes these absolute, which include_bytes! needs.
+    rustc_env = {k: "$(execpath %s)" % v for k, v in WEB_FILES.items()},
+    visibility = ["//packaging:__pkg__"],
+    deps = [
+        ":server_lib",
+        "@crates//:anyhow",
+        "@crates//:clap",
+        "@crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "server_test",
+    size = "small",
+    crate = ":server_lib",
+    deps = all_crate_deps(normal_dev = True),
+)

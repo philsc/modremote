@@ -1,0 +1,30 @@
+[package]
+name = "modremote_server"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "modremote"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+dirs.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+modremote_core = { path = "../core" }
+zip.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

@@ -87,6 +87,7 @@ crate.from_cargo(
     manifests = [
         "//:Cargo.toml",
         "//app/core:Cargo.toml",
+        "//app/server:Cargo.toml",
         "//app/web:Cargo.toml",
     ],
     supported_platform_triples = [
