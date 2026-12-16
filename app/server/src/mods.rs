@@ -134,13 +134,34 @@ impl Game {
         if to.exists() {
             bail!("{} already exists", to.display());
         }
-        fs::rename(&from, &to)
-            .with_context(|| format!("moving {} to {}", from.display(), to.display()))
+        rename(&from, &to).with_context(|| format!("moving {} to {}", from.display(), to.display()))
     }
 
     pub fn delete(&self, folder: &str) -> Result<()> {
         let (path, _) = self.locate(folder)?;
         fs::remove_dir_all(&path).with_context(|| format!("deleting {}", path.display()))
+    }
+}
+
+/// Renames `from` to `to`. On Windows, a folder whose files were just
+/// written often can't be moved for a moment, because Defender or the
+/// search indexer still has one of them open. So there, an access denied or
+/// sharing violation is tried again for about a second, as rustup and pip
+/// do.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+    const BUSY: [i32; 3] = [5, 32, 33];
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows) && tries < 10 && BUSY.contains(&e.raw_os_error().unwrap_or(0)) =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
     }
 }
 

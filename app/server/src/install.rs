@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use modremote_core::{InstallResult, WINDOWS_RESERVED, valid_mod_id};
 
-use crate::mods::{Game, Manifest};
+use crate::mods::{self, Game, Manifest};
 
 /// The most a zip may hold once extracted. The biggest Enshrouded mods are
 /// a few megabytes.
@@ -157,7 +157,7 @@ fn install_from(
             }
             fs::create_dir_all(&target_dir)
                 .with_context(|| format!("creating {}", target_dir.display()))?;
-            fs::rename(&dir, &target)
+            mods::rename(&dir, &target)
                 .with_context(|| format!("moving the new mod to {}", target.display()))
         })();
         if let Err(e) = step {
@@ -182,7 +182,7 @@ fn failed(
     let mut msg = format!("{e:#}");
     let mut stranded = Vec::new();
     for (path, backup) in moved {
-        if fs::rename(backup, path).is_err() {
+        if mods::rename(backup, path).is_err() {
             stranded.push(backup.display().to_string());
         }
     }
@@ -217,7 +217,7 @@ fn back_up(game: &Game, id: &str, path: &Path) -> Result<PathBuf> {
         to = backups.join(format!("{id}-{secs}-{n}"));
         n += 1;
     }
-    fs::rename(path, &to).with_context(|| format!("moving the old copy to {}", to.display()))?;
+    mods::rename(path, &to).with_context(|| format!("moving the old copy to {}", to.display()))?;
     Ok(to)
 }
 

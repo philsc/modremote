@@ -21,6 +21,11 @@ use crate::mods::Game;
 
 const COOKIE: &str = "modremote_session";
 
+/// The most an upload's body may be: the zip, plus room for the multipart
+/// boundaries and headers around it, so that every zip the page lets
+/// through (up to [`MAX_UPLOAD_BYTES`]) fits.
+const MAX_UPLOAD_BODY: usize = MAX_UPLOAD_BYTES as usize + (64 << 10);
+
 /// A file of the page, built into the binary.
 pub struct Asset {
     pub path: &'static str,
@@ -54,7 +59,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}", delete(delete_mod))
         .route(
             "/api/upload",
-            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize)),
+            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
         );
     for asset in state.assets {
         router = router.route(
@@ -191,7 +196,12 @@ fn require_game(state: &AppState) -> ApiResult<&Game> {
 async fn require_stopped(state: &AppState) -> ApiResult<&Game> {
     let game = require_game(state)?;
     let check = state.game_running;
-    if tokio::task::spawn_blocking(check).await.unwrap_or(false) {
+    // If the check itself fails, nothing is changed: the game might be
+    // loading the mods.
+    let running = tokio::task::spawn_blocking(check)
+        .await
+        .map_err(|e| anyhow::Error::from(e).context("checking whether Enshrouded is running"))?;
+    if running {
         return Err(AppError::new(
             StatusCode::CONFLICT,
             "Enshrouded is running. It only reads mods when it starts, so quit it first.",
@@ -314,11 +324,20 @@ async fn set_enabled(
     enable: bool,
 ) -> ApiResult<StatusCode> {
     require_login(&state, &headers)?;
-    let _changes = state.changes.lock().await;
+    let changes = state.changes.clone().lock_owned().await;
     let game = require_stopped(&state).await?;
     game.locate(&folder)
         .map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    game.set_enabled(&folder, enable)?;
+    // A rename may wait a moment on Windows (see `mods::rename`). As with
+    // an upload, the lock goes with the move, which goes on even if the
+    // client goes away.
+    let game = game.clone();
+    tokio::task::spawn_blocking(move || {
+        let _changes = changes;
+        game.set_enabled(&folder, enable)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -58,6 +58,10 @@ fn registry_steam_path() -> Option<PathBuf> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
+    // Piped, `reg` writes in the console's OEM code page, not UTF-8, so a
+    // path with non-ASCII characters comes out garbled. It then isn't found,
+    // and the search falls back to the usual places; --game-dir (or
+    // install.ps1 -GameDir) covers that case.
     let text = String::from_utf8_lossy(&out.stdout);
     // "    SteamPath    REG_SZ    c:/program files (x86)/steam"
     let line = text.lines().find(|l| l.contains("SteamPath"))?;
