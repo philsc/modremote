@@ -3,13 +3,20 @@ module(
     version = "0.0.0",
 )
 
+bazel_dep(name = "aspect_rules_js", version = "3.5.1")
+bazel_dep(name = "aspect_rules_lint", version = "2.9.1")
 bazel_dep(name = "bazel_lib", version = "3.7.2")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "buildifier_prebuilt", version = "10.1.0")
 bazel_dep(name = "llvm", version = "0.8.24")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_rust_wasm_bindgen", version = "0.74.0")
+
+# aspect_rules_lint, via rules_buf, asks for rules_go 0.42.0, which uses the
+# CcInfo symbol that Bazel 9 removed.
+bazel_dep(name = "rules_go", version = "0.60.0", repo_name = None)
 
 # The crate extension materializes the host's cargo and rustc (~800MB) on
 # every fresh output base unless MODULE.bazel.lock keeps its result. The
@@ -134,3 +141,16 @@ native_binary(
 )
 
 register_toolchains("//tools/wasm_bindgen:toolchain")
+
+# The npm packages, for now only formatters. After editing package.json, run:
+#   bazel run -- @pnpm//:pnpm --dir $PWD install --lockfile-only
+npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
+npm.npm_translate_lock(
+    name = "npm",
+    npmrc = "//:.npmrc",
+    pnpm_lock = "//:pnpm-lock.yaml",
+)
+use_repo(npm, "npm")
+
+pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm")
+use_repo(pnpm, "pnpm")

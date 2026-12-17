@@ -1,0 +1,37 @@
+load("@aspect_rules_lint//format:defs.bzl", "format_multirun")
+load("@npm//:@taplo/cli/package_json.bzl", taplo = "bin")
+load("@npm//:prettier/package_json.bzl", prettier = "bin")
+
+# Format all files:     bazel run //:format
+# Format some files:    bazel run //:format -- PATH...
+# Check without fixing: bazel run //:format.check
+format_multirun(
+    name = "format",
+    css = ":prettier",
+    html = ":prettier",
+    # Also covers JSON.
+    javascript = ":prettier",
+    markdown = ":prettier",
+    # The pinned toolchain's rustfmt. It reads the edition from //:rustfmt.toml.
+    rust = "@rules_rust//tools/upstream_wrapper:rustfmt",
+    starlark = "@buildifier_prebuilt//:buildifier",
+    # Only `bazel run` uses the formatters. Leaving them out of //... keeps
+    # `bazel test //...` from fetching Node, prettier, and the other tools.
+    tags = ["manual"],
+    toml = ":taplo",
+    visibility = ["//:__pkg__"],
+)
+
+prettier.prettier_binary(
+    name = "prettier",
+    # Run in the workspace rather than in bazel-bin, so that prettier finds
+    # .prettierignore and the files it's given.
+    env = {"BAZEL_BINDIR": "."},
+    tags = ["manual"],
+)
+
+taplo.taplo_binary(
+    name = "taplo",
+    env = {"BAZEL_BINDIR": "."},
+    tags = ["manual"],
+)
