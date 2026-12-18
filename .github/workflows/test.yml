@@ -27,6 +27,9 @@ jobs:
           bazelisk-cache: true
           disk-cache: ${{ github.workflow }}
           repository-cache: true
+          # Only main saves caches. PR caches can't be read by other PRs, and
+          # they would evict main's.
+          cache-save: ${{ github.event_name != 'pull_request' }}
       # Lint in the same invocation, which shares the analysis with the tests.
       # --test_output=errors prints the failing tests' logs here.
       - run: bazel test --config=lint --profile="$RUNNER_TEMP/profile.json.gz" //...
