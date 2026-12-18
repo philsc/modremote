@@ -63,15 +63,26 @@ $dir = Join-Path $env:LOCALAPPDATA "modremote"
 $target = Join-Path $dir "modremote.exe"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
-# Stop this user's running copies, and wait until Windows lets go of the
-# exe, so that it can be replaced. That includes one started from anywhere
-# else (e.g. by double-clicking modremote.exe in Downloads), which would
-# keep the port.
-$session = (Get-Process -Id $PID).SessionId
-$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
+# This user's running copies, from anywhere (e.g. one double-clicked in
+# Downloads, which would keep the port). Found by owner, not by session:
+# over ssh the script runs in a session of its own, apart from the desktop
+# where the logon task started the program. Other users' copies are left
+# alone; GetOwner fails for them without administrator rights anyway.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+function Get-OwnCopies {
+    @(Get-CimInstance Win32_Process -Filter "Name='modremote.exe'" | Where-Object {
+        $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
+        $owner.ReturnValue -eq 0 -and "$($owner.Domain)\$($owner.User)" -eq $me
+    })
+}
+# Stop them, and the task's run (so that starting the task again below
+# isn't ignored as a second instance), and wait until Windows lets go of
+# the exe, so that it can be replaced.
+if ($task) { Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue }
+$running = @(Get-OwnCopies | ForEach-Object { $_.ProcessId })
 if ($running) {
-    $running | Stop-Process -Force
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    Stop-Process -Id $running -Force -ErrorAction SilentlyContinue
+    Wait-Process -Id $running -Timeout 10 -ErrorAction SilentlyContinue
 }
 # When -Exe is the installed copy itself, there's nothing to copy, and
 # Copy-Item would refuse to copy a file onto itself.
@@ -92,12 +103,14 @@ if ($NoAutostart) {
     # session, with their rights: a standard user can register that
     # without administrator rights. The program has no console, so no
     # window shows. Not stopped after the default 3 days, nor on battery.
+    # Priority 5 is a normal process (the default 7 is below normal, with
+    # lower I/O priority too, which slows installing mods while a game runs).
     $action = New-ScheduledTaskAction -Execute $target -Argument $arguments -WorkingDirectory $dir
     $user = "$env:USERDOMAIN\$env:USERNAME"
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -Priority 5
     Register-ScheduledTask -TaskName $taskName -TaskPath "\" -Action $action -Trigger $trigger `
         -Principal $principal -Settings $settings -Description "Manage game mods from your phone" -Force | Out-Null
 }
@@ -166,11 +179,21 @@ if ($NoAutostart) {
     exit 0
 }
 
-$server = Start-Process -FilePath $target -ArgumentList $arguments -WorkingDirectory $dir -PassThru
-# It exits right away when it can't start, e.g. when another program has
-# the port. Why is in the log.
+# Started through the task, as at logon: in the user's desktop session,
+# also when this script runs over ssh, where a program started directly
+# would be in the ssh session and end when it disconnects. The task only
+# runs while the user is logged on at the PC.
+$lastRun = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\").LastRunTime
+try { Start-ScheduledTask -TaskName $taskName -TaskPath "\" } catch { }
 Start-Sleep -Seconds 2
-if ($server.HasExited) {
+if (-not (Get-OwnCopies | Where-Object { $_.ExecutablePath -eq $target })) {
+    if ((Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\").LastRunTime -eq $lastRun) {
+        Write-Host "Installed to $target. It couldn't start now (you aren't logged on at the PC), so it starts at your next logon there."
+        Write-Host "Your Wi-Fi network must be set to Private in Windows for the phone to reach it."
+        exit 0
+    }
+    # It exits right away when it can't start, e.g. when another program
+    # has the port. Why is in the log.
     Write-Warning "Installed to $target, but it stopped right after starting. See why in $env:APPDATA\modremote\server.log"
     exit 1
 }

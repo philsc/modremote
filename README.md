@@ -82,7 +82,9 @@ Don't forward the port to the internet: the page uses plain HTTP.
      A phone on another subnet, as with some guest or mesh Wi-Fi, can't get
      through. It also removes rules that block the program, which Windows
      adds when its own firewall prompt for it is cancelled.
-   - starts the program now
+   - starts the program now through that task, so in your desktop session
+     even when the script runs over ssh (if you aren't logged on at the PC,
+     it starts at your next logon instead)
 4. A browser opens on the PC so you can choose a PIN. The page then shows the
    address to open on your phone, e.g. `http://192.168.0.29:8787`.
 

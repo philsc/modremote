@@ -2,16 +2,23 @@
 # %APPDATA%\modremote are kept; delete that folder too to forget them.
 $ErrorActionPreference = "Continue"
 $dir = Join-Path $env:LOCALAPPDATA "modremote"
+$taskName = "Mod Remote ($env:USERNAME)"
+Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue
 # Stop this user's copies, wherever they run from, and wait until Windows
-# lets go of the exe so that its folder can be removed.
-$session = (Get-Process -Id $PID).SessionId
-$running = Get-Process -Name "modremote" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
+# lets go of the exe so that its folder can be removed. Found by owner, not
+# by session: over ssh the script runs apart from the desktop where the
+# logon task started the program.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$running = @(Get-CimInstance Win32_Process -Filter "Name='modremote.exe'" | Where-Object {
+    $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
+    $owner.ReturnValue -eq 0 -and "$($owner.Domain)\$($owner.User)" -eq $me
+} | ForEach-Object { $_.ProcessId })
 if ($running) {
-    $running | Stop-Process -Force
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    Stop-Process -Id $running -Force -ErrorAction SilentlyContinue
+    Wait-Process -Id $running -Timeout 10 -ErrorAction SilentlyContinue
 }
 # The logon task, and the Startup shortcut of an older install.
-Unregister-ScheduledTask -TaskName "Mod Remote ($env:USERNAME)" -TaskPath "\" -Confirm:$false -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName $taskName -TaskPath "\" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item -Force -LiteralPath (Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk") -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
 # What couldn't be removed.
