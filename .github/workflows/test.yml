@@ -1,0 +1,43 @@
+name: Test
+
+on:
+  pull_request:
+  # Runs on main fill the caches that PR runs can read.
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Only on PRs: a cancelled run on main wouldn't save the caches.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Ubuntu 24.04 blocks unprivileged user namespaces, which the
+      # linux-sandbox that .bazelrc forces needs.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: bazel-contrib/setup-bazel@0.19.1
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}
+          repository-cache: true
+          # Only main saves caches. PR caches can't be read by other PRs, and
+          # they would evict main's.
+          cache-save: ${{ github.event_name != 'pull_request' }}
+      # Lint in the same invocation, which shares the analysis with the tests.
+      # --test_output=errors prints the failing tests' logs here.
+      - run: bazel test --config=lint --profile="$RUNNER_TEMP/profile.json.gz" //...
+      # Where the run's time went, for `bazel analyze-profile` or
+      # chrome://tracing.
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bazel-profile
+          path: ${{ runner.temp }}/profile.json.gz
+          if-no-files-found: ignore
