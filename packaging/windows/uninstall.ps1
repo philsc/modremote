@@ -2,18 +2,23 @@
 # %APPDATA%\modremote are kept; delete that folder too to forget them.
 $ErrorActionPreference = "Continue"
 $dir = Join-Path $env:LOCALAPPDATA "modremote"
-$taskName = "Mod Remote ($env:USERNAME)"
-Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue
-# Stop this user's copies, wherever they run from, and wait until Windows
-# lets go of the exe so that its folder can be removed. Found by owner, not
-# by session: over ssh the script runs apart from the desktop where the
-# logon task started the program. GetOwner fails for a copy that exited
-# after it was listed, which is fine.
+# Keyed on the user as Windows knows them, as in install.ps1, not on the
+# USERNAME variable, which depends on how the session was started.
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$userName = $me.Split('\')[-1]
+$taskName = "Mod Remote ($userName)"
+# Stop this user's copies, wherever they run from, and the task's run, and
+# wait until Windows lets go of the exe so that its folder can be removed.
+# Found by owner, not by session: over ssh the script runs apart from the
+# desktop where the logon task started the program. GetOwner fails for a
+# copy that exited after it was listed, which is fine. They're listed
+# before the task's run is stopped, so that its copy, which is exiting
+# then, is still waited for.
 $running = @(Get-CimInstance Win32_Process -Filter "Name='modremote.exe'" | Where-Object {
     $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
     $owner -and $owner.ReturnValue -eq 0 -and "$($owner.Domain)\$($owner.User)" -eq $me
 } | ForEach-Object { $_.ProcessId })
+Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue
 if ($running) {
     Stop-Process -Id $running -Force -ErrorAction SilentlyContinue
     Wait-Process -Id $running -Timeout 10 -ErrorAction SilentlyContinue
@@ -29,7 +34,7 @@ if (Test-Path -LiteralPath $dir) {
     Write-Warning "Couldn't remove $dir. Close Mod Remote and run uninstall.ps1 again."
     $left += "the program's folder"
 }
-$rule = "Mod Remote web page ($env:USERNAME)"
+$rule = "Mod Remote web page ($userName)"
 $target = Join-Path $dir "modremote.exe"
 # install.ps1's rule, and any other for the program, such as the Block
 # rules Windows adds when its firewall prompt is cancelled.

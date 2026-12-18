@@ -100,6 +100,9 @@ installs a new build first, add `-NoAutostart`. The script then copies the
 program, lets it through the firewall and removes the logon task (or an
 older install's Startup shortcut), but registers nothing and starts
 nothing; `-GameDir`, `-FindGame` and `-Port` are left to whatever starts it.
+With no task or shortcut left to read them from, a later run without
+`-NoAutostart` goes back to port 8787 and to finding the game through Steam,
+unless `-GameDir` and `-Port` are given again.
 
 ## Install on Linux
 

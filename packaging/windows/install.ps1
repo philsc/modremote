@@ -31,9 +31,16 @@ if ($FindGame -and $GameDir) { throw "Give either -GameDir or -FindGame, not bot
 
 if (-not (Test-Path -LiteralPath $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
 
+# This user, as Windows knows them. (The USERDOMAIN and USERNAME variables
+# depend on how the session was started, e.g. over ssh.) The task, the
+# firewall rule and the copies to stop are all keyed on it, so that a run
+# over ssh finds what a local run made, and the other way round.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$userName = $me.Split('\')[-1]
+
 # The last run's options, from the logon task it made, or from the Startup
 # shortcut that installs before the task made.
-$taskName = "Mod Remote ($env:USERNAME)"
+$taskName = "Mod Remote ($userName)"
 $task = Get-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue
 $linkPath = Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk"
 $previous = ""
@@ -74,7 +81,6 @@ New-Item -ItemType Directory -Force -Path $dir | Out-Null
 # GetOwner also fails for a copy that exited after it was listed (e.g.
 # while the task's run is stopped, or when it can't get the port), which
 # mustn't stop the script.
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 function Get-OwnCopies {
     @(Get-CimInstance Win32_Process -Filter "Name='modremote.exe'" | Where-Object {
         $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
@@ -83,9 +89,11 @@ function Get-OwnCopies {
 }
 # Stop them, and the task's run (so that starting the task again below
 # isn't ignored as a second instance), and wait until Windows lets go of
-# the exe, so that it can be replaced.
-if ($task) { Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue }
+# the exe, so that it can be replaced. They're listed before the task's run
+# is stopped: listed after, its copy may already be exiting, GetOwner fails
+# for it, and it isn't waited for, so the exe may still be in use below.
 $running = @(Get-OwnCopies | ForEach-Object { $_.ProcessId })
+if ($task) { Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue }
 if ($running) {
     Stop-Process -Id $running -Force -ErrorAction SilentlyContinue
     Wait-Process -Id $running -Timeout 10 -ErrorAction SilentlyContinue
@@ -112,8 +120,7 @@ if ($NoAutostart) {
     # Priority 5 is a normal process (the default 7 is below normal, with
     # lower I/O priority too, which slows installing mods while a game runs).
     $action = New-ScheduledTaskAction -Execute $target -Argument $arguments -WorkingDirectory $dir
-    # The same user as the owner filter above. (The USERDOMAIN and USERNAME
-    # variables depend on how the session was started, e.g. over ssh.)
+    # The same user as the owner filter above.
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
     $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
@@ -129,7 +136,7 @@ Remove-Item -Force -LiteralPath $linkPath -ErrorAction SilentlyContinue
 # the script runs again with another -Port. Each Windows user has their own
 # copy of the program, so each gets their own rule. It only lets in the
 # local network, so not a forwarded port or a VPN.
-$rule = "Mod Remote web page ($env:USERNAME)"
+$rule = "Mod Remote web page ($userName)"
 function Test-FirewallRule {
     foreach ($r in @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) {
         $program = ($r | Get-NetFirewallApplicationFilter).Program
