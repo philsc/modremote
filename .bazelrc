@@ -23,5 +23,9 @@ build:lint --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:lint --output_groups=+clippy_checks
 build:lint --@rules_rust//rust/settings:clippy_flags=-Dwarnings
 
+# Opt out of the usage reports that Aspect's rulesets (rules_lint, rules_js)
+# send. See https://github.com/aspect-build/tools_telemetry
+common --repo_env=DO_NOT_TRACK=1
+
 # User-specific settings
 try-import %workspace%/.bazelrc.user

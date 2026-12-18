@@ -69,6 +69,7 @@ Don't forward the port to the internet: the page uses plain HTTP.
    isn't found automatically, or `-Port 8787` to pick a different port.
    Running the script again, e.g. to update the program, keeps these unless
    you give them again; `-FindGame` goes back to finding the game.
+
 3. The script:
    - copies the program to `%LOCALAPPDATA%\modremote`
    - starts it at every logon (with no window)
@@ -81,7 +82,7 @@ Don't forward the port to the internet: the page uses plain HTTP.
 4. A browser opens on the PC so you can choose a PIN. The page then shows the
    address to open on your phone, e.g. `http://192.168.0.29:8787`.
 
-Windows must treat your Wi-Fi or Ethernet as a *Private* network for the
+Windows must treat your Wi-Fi or Ethernet as a _Private_ network for the
 phone to reach the PC. The log is in `%APPDATA%\modremote\server.log`.
 
 The program looks up the phone address only when it starts. If the network
@@ -97,10 +98,10 @@ systemctl --user daemon-reload
 systemctl --user enable --now modremote
 ```
 
-1. Open `http://localhost:8787` on the PC to choose a PIN. `journalctl --user
-   -u modremote` shows the address to open on your phone. If it doesn't,
-   the network wasn't up yet when the service started; `systemctl --user
-   restart modremote` fixes that.
+1. Open `http://localhost:8787` on the PC to choose a PIN.
+   `journalctl --user -u modremote` shows the address to open on your phone.
+   If it doesn't, the network wasn't up yet when the service started;
+   `systemctl --user restart modremote` fixes that.
 2. If a firewall is on, open TCP port 8787 to your local network. For
    example, if your network is `192.168.1.x`:
    `sudo ufw allow from 192.168.1.0/24 to any port 8787 proto tcp`.

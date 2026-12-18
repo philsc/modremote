@@ -1,0 +1,11 @@
+# Generated lockfiles.
+cargo-bazel-lock.json
+pnpm-lock.yaml
+
+# Claude Code's configuration and helpers.
+.claude/
+
+# Written by trail, which rewrites its files at the start of a session in
+# every new checkout. Formatting them would make that rewrite show up as a
+# change.
+.trail/
