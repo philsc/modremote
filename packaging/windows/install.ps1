@@ -206,8 +206,11 @@ function Get-TaskState { (Get-ScheduledTask -TaskName $taskName -TaskPath "\").S
 $deadline = (Get-Date).AddSeconds(15)
 do {
     Start-Sleep -Milliseconds 500
-    $state = Get-TaskState
+    # LastRunTime first: once it has changed, a State read after it is
+    # Running unless the run really ended. The other way round, a run that
+    # starts between the two reads looks like one that already ended.
     $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\"
+    $state = Get-TaskState
 } while ($state -ne 'Running' -and $info.LastRunTime -eq $lastRun -and (Get-Date) -lt $deadline)
 # It exits right away when it can't start, e.g. when another program has
 # the port, so it must still be running a moment later.
