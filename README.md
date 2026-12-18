@@ -72,13 +72,19 @@ Don't forward the port to the internet: the page uses plain HTTP.
 
 3. The script:
    - copies the program to `%LOCALAPPDATA%\modremote`
-   - starts it at every logon (with no window)
+   - starts it at every logon (with no window), through a scheduled task
+     of your own, "Mod Remote (<your user name>)". Not through the Startup
+     folder, which only Explorer runs: a PC whose shell is something else,
+     such as Steam's Big Picture, would never start it.
    - lets the program through the firewall on **private** networks, from
-     the PC's own subnet only (it asks for administrator rights for this).
+     the PC's own subnet only (it asks for administrator rights for this,
+     unless PowerShell already has them, as over ssh as an administrator).
      A phone on another subnet, as with some guest or mesh Wi-Fi, can't get
      through. It also removes rules that block the program, which Windows
      adds when its own firewall prompt for it is cancelled.
-   - starts the program now
+   - starts the program now through that task, so in your desktop session
+     even when the script runs over ssh (if you aren't logged on at the PC,
+     it starts at your next logon instead)
 4. A browser opens on the PC so you can choose a PIN. The page then shows the
    address to open on your phone, e.g. `http://192.168.0.29:8787`.
 
@@ -88,6 +94,15 @@ phone to reach the PC. The log is in `%APPDATA%\modremote\server.log`.
 The program looks up the phone address only when it starts. If the network
 wasn't up yet at logon, the page and the log don't show it; running
 `install.ps1` again restarts the program, which fixes that.
+
+Where something else starts the program at logon, such as an updater that
+installs a new build first, add `-NoAutostart`. The script then copies the
+program, lets it through the firewall and removes the logon task (or an
+older install's Startup shortcut), but registers nothing and starts
+nothing; `-GameDir`, `-FindGame` and `-Port` are left to whatever starts it.
+With no task or shortcut left to read them from, a later run without
+`-NoAutostart` goes back to port 8787 and to finding the game through Steam,
+unless `-GameDir` and `-Port` are given again.
 
 ## Install on Linux
 
