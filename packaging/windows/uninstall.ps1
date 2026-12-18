@@ -10,6 +10,8 @@ if ($running) {
     $running | Stop-Process -Force
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
+# The logon task, and the Startup shortcut of an older install.
+Unregister-ScheduledTask -TaskName "Mod Remote ($env:USERNAME)" -TaskPath "\" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item -Force -LiteralPath (Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk") -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
 # What couldn't be removed.
@@ -32,7 +34,15 @@ if (Test-FirewallRules) {
     $program = $target -replace "'", "''"
     $cmd = "Remove-NetFirewallRule -DisplayName '$name' -ErrorAction SilentlyContinue; " +
         "Get-NetFirewallApplicationFilter | Where-Object { `$_.Program -eq '$program' } | Get-NetFirewallRule | Remove-NetFirewallRule"
-    Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
+    # Already elevated (e.g. over ssh as an administrator): run it here.
+    $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        if ($identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            & ([scriptblock]::Create($cmd))
+        } else {
+            Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
+        }
+    } catch { }
     # Declining the prompt only prints an error, so look for the rules again.
     if (Test-FirewallRules) {
         Write-Warning "Firewall rules for Mod Remote are still there. Run uninstall.ps1 again to remove them."

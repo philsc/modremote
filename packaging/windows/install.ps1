@@ -1,6 +1,8 @@
 # Installs modremote for the current Windows user:
 #   - copies modremote.exe to %LOCALAPPDATA%\modremote
-#   - starts it now, and at every logon through a Startup shortcut
+#   - starts it now, and at every logon through a scheduled task of the
+#     user's own (not the Startup folder, which only Explorer runs, so a
+#     replacement shell such as Steam's Big Picture never would)
 #   - lets it through Windows Firewall from the local network, on private
 #     networks only (asks for administrator rights once)
 #
@@ -10,11 +12,18 @@
 # last run unless they are given again. -FindGame goes back to finding the
 # game through Steam. (-GameDir "" can't do that: Windows PowerShell leaves
 # an empty argument out when it starts another program, here powershell.)
+#
+# -NoAutostart is for a PC where something else starts the program, e.g. an
+# updater that runs at logon and starts it with options of its own: the
+# program is copied, unblocked and let through the firewall, the logon task
+# or Startup shortcut of an earlier install is removed, and nothing is
+# registered or started. -GameDir, -FindGame and -Port do nothing then.
 param(
     [string]$Exe = (Join-Path $PSScriptRoot "modremote.exe"),
     [string]$GameDir = "",
     [switch]$FindGame,
-    [int]$Port = 8787
+    [int]$Port = 8787,
+    [switch]$NoAutostart
 )
 $ErrorActionPreference = "Stop"
 
@@ -22,10 +31,17 @@ if ($FindGame -and $GameDir) { throw "Give either -GameDir or -FindGame, not bot
 
 if (-not (Test-Path -LiteralPath $Exe)) { throw "There is no $Exe. Put install.ps1 next to modremote.exe." }
 
-# The last run's options, from the Startup shortcut it made.
-$shell = New-Object -ComObject WScript.Shell
+# The last run's options, from the logon task it made, or from the Startup
+# shortcut that installs before the task made.
+$taskName = "Mod Remote ($env:USERNAME)"
+$task = Get-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue
 $linkPath = Join-Path ([Environment]::GetFolderPath("Startup")) "Mod Remote.lnk"
-$previous = if (Test-Path -LiteralPath $linkPath) { $shell.CreateShortcut($linkPath).Arguments } else { "" }
+$previous = ""
+if ($task) {
+    $previous = [string]$task.Actions[0].Arguments
+} elseif (Test-Path -LiteralPath $linkPath) {
+    $previous = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath).Arguments
+}
 if (-not $PSBoundParameters.ContainsKey("Port") -and $previous -match '--listen \S+:(\d+)') {
     $Port = [int]$Matches[1]
 }
@@ -69,12 +85,25 @@ Unblock-File -LiteralPath $target
 
 $arguments = "--listen 0.0.0.0:$Port$gameArg"
 
-$link = $shell.CreateShortcut($linkPath)
-$link.TargetPath = $target
-$link.Arguments = $arguments
-$link.WorkingDirectory = $dir
-$link.Description = "Manage game mods from your phone"
-$link.Save()
+if ($NoAutostart) {
+    if ($task) { Unregister-ScheduledTask -TaskName $taskName -TaskPath "\" -Confirm:$false }
+} else {
+    # A task of the user's own, run at their own logon only, in their
+    # session, with their rights: a standard user can register that
+    # without administrator rights. The program has no console, so no
+    # window shows. Not stopped after the default 3 days, nor on battery.
+    $action = New-ScheduledTaskAction -Execute $target -Argument $arguments -WorkingDirectory $dir
+    $user = "$env:USERDOMAIN\$env:USERNAME"
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $taskName -TaskPath "\" -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings -Description "Manage game mods from your phone" -Force | Out-Null
+}
+# The task replaces the shortcut of an older install; -NoAutostart removes
+# it either way.
+Remove-Item -Force -LiteralPath $linkPath -ErrorAction SilentlyContinue
 
 # The rule allows the program rather than a port, so it stays right when
 # the script runs again with another -Port. Each Windows user has their own
@@ -115,14 +144,26 @@ if (-not (Test-FirewallRule) -or (Test-BlockRule)) {
         "Get-NetFirewallApplicationFilter | Where-Object { `$_.Program -eq '$program' } | Get-NetFirewallRule | " +
         "Where-Object { `$_.Direction -eq 'Inbound' -and `$_.Action -eq 'Block' } | Remove-NetFirewallRule; " +
         "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Action Allow -Protocol TCP -Profile Private -RemoteAddress LocalSubnet -Program '$program'"
-    # Declining the prompt throws; a command that fails in the elevated
+    # Already elevated, as over ssh as an administrator, which gets a full
+    # token and where nobody could answer a prompt: run it here. Otherwise
+    # declining the prompt throws; a command that fails in the elevated
     # window doesn't, so look for the rule afterwards either way.
+    $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     try {
-        Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
+        if ($identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            & ([scriptblock]::Create($cmd))
+        } else {
+            Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Command", $cmd
+        }
     } catch { }
     if (-not (Test-FirewallRule) -or (Test-BlockRule)) {
         Write-Warning "The firewall rule wasn't added, or a rule blocking Mod Remote wasn't removed, so the phone may not reach the PC. Run install.ps1 again to retry."
     }
+}
+
+if ($NoAutostart) {
+    Write-Host "Installed to $target. Nothing starts it: that is up to whatever runs it at logon."
+    exit 0
 }
 
 $server = Start-Process -FilePath $target -ArgumentList $arguments -WorkingDirectory $dir -PassThru
