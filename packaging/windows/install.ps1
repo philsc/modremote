@@ -46,7 +46,10 @@ if (-not $PSBoundParameters.ContainsKey("Port") -and $previous -match '--listen 
     $Port = [int]$Matches[1]
 }
 $gameArg = ""
-if ($GameDir) {
+if ($NoAutostart) {
+    # Nothing is started with them, so a -GameDir that doesn't exist
+    # mustn't stop the install.
+} elseif ($GameDir) {
     # The program starts in its own folder, so a relative path must become
     # an absolute one. A trailing backslash (as in D:\) would escape the
     # closing quote of --game-dir "...", so it's doubled: "D:\\" reaches the
@@ -68,11 +71,14 @@ New-Item -ItemType Directory -Force -Path $dir | Out-Null
 # over ssh the script runs in a session of its own, apart from the desktop
 # where the logon task started the program. Other users' copies are left
 # alone; GetOwner fails for them without administrator rights anyway.
+# GetOwner also fails for a copy that exited after it was listed (e.g.
+# while the task's run is stopped, or when it can't get the port), which
+# mustn't stop the script.
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 function Get-OwnCopies {
     @(Get-CimInstance Win32_Process -Filter "Name='modremote.exe'" | Where-Object {
-        $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
-        $owner.ReturnValue -eq 0 -and "$($owner.Domain)\$($owner.User)" -eq $me
+        $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
+        $owner -and $owner.ReturnValue -eq 0 -and "$($owner.Domain)\$($owner.User)" -eq $me
     })
 }
 # Stop them, and the task's run (so that starting the task again below
@@ -106,9 +112,10 @@ if ($NoAutostart) {
     # Priority 5 is a normal process (the default 7 is below normal, with
     # lower I/O priority too, which slows installing mods while a game runs).
     $action = New-ScheduledTaskAction -Execute $target -Argument $arguments -WorkingDirectory $dir
-    $user = "$env:USERDOMAIN\$env:USERNAME"
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    # The same user as the owner filter above. (The USERDOMAIN and USERNAME
+    # variables depend on how the session was started, e.g. over ssh.)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
+    $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -Priority 5
     Register-ScheduledTask -TaskName $taskName -TaskPath "\" -Action $action -Trigger $trigger `
@@ -183,17 +190,37 @@ if ($NoAutostart) {
 # also when this script runs over ssh, where a program started directly
 # would be in the ssh session and end when it disconnects. The task only
 # runs while the user is logged on at the PC.
+# The task's action is the program itself, so the task is Running exactly
+# while the program runs. Start-ScheduledTask only queues the run, so wait
+# up to 15 s for it to start, or to have run and ended.
 $lastRun = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\").LastRunTime
 try { Start-ScheduledTask -TaskName $taskName -TaskPath "\" } catch { }
-Start-Sleep -Seconds 2
-if (-not (Get-OwnCopies | Where-Object { $_.ExecutablePath -eq $target })) {
-    if ((Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\").LastRunTime -eq $lastRun) {
+function Get-TaskState { (Get-ScheduledTask -TaskName $taskName -TaskPath "\").State }
+$deadline = (Get-Date).AddSeconds(15)
+do {
+    Start-Sleep -Milliseconds 500
+    $state = Get-TaskState
+    $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\"
+} while ($state -ne 'Running' -and $info.LastRunTime -eq $lastRun -and (Get-Date) -lt $deadline)
+# It exits right away when it can't start, e.g. when another program has
+# the port, so it must still be running a moment later.
+if ($state -eq 'Running') {
+    Start-Sleep -Seconds 2
+    $state = Get-TaskState
+    $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\"
+}
+if ($state -ne 'Running') {
+    # The run didn't happen, or Task Scheduler refused it because the user
+    # isn't logged on (0x800710E0, "the operator or administrator has
+    # refused the request"; 0x8007052E, a logon failure).
+    # In decimal: Windows PowerShell reads 0x800710E0 as a negative Int32.
+    $notLoggedOn = @([uint32]2147946720, [uint32]2147943726) -contains [uint32]$info.LastTaskResult
+    if ($info.LastRunTime -eq $lastRun -or $notLoggedOn) {
         Write-Host "Installed to $target. It couldn't start now (you aren't logged on at the PC), so it starts at your next logon there."
         Write-Host "Your Wi-Fi network must be set to Private in Windows for the phone to reach it."
         exit 0
     }
-    # It exits right away when it can't start, e.g. when another program
-    # has the port. Why is in the log.
+    # Why is in the log.
     Write-Warning "Installed to $target, but it stopped right after starting. See why in $env:APPDATA\modremote\server.log"
     exit 1
 }

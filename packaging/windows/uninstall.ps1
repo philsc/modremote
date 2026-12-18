@@ -7,11 +7,12 @@ Stop-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContin
 # Stop this user's copies, wherever they run from, and wait until Windows
 # lets go of the exe so that its folder can be removed. Found by owner, not
 # by session: over ssh the script runs apart from the desktop where the
-# logon task started the program.
+# logon task started the program. GetOwner fails for a copy that exited
+# after it was listed, which is fine.
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $running = @(Get-CimInstance Win32_Process -Filter "Name='modremote.exe'" | Where-Object {
-    $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
-    $owner.ReturnValue -eq 0 -and "$($owner.Domain)\$($owner.User)" -eq $me
+    $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
+    $owner -and $owner.ReturnValue -eq 0 -and "$($owner.Domain)\$($owner.User)" -eq $me
 } | ForEach-Object { $_.ProcessId })
 if ($running) {
     Stop-Process -Id $running -Force -ErrorAction SilentlyContinue
