@@ -16,7 +16,9 @@ format_multirun(
     rust = "@rules_rust//tools/upstream_wrapper:rustfmt",
     starlark = "@buildifier_prebuilt//:buildifier",
     # Only `bazel run` uses the formatters. Leaving them out of //... keeps
-    # `bazel test //...` from fetching Node, prettier, and the other tools.
+    # `bazel test //...` from fetching Node. It still downloads the prettier
+    # and taplo tarballs: the load()s above fetch the repos that hold their
+    # package_json.bzl, and those repos download the tarballs.
     tags = ["manual"],
     toml = ":taplo",
     visibility = ["//:__pkg__"],
