@@ -13,6 +13,7 @@ bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_rust_wasm_bindgen", version = "0.74.0")
+bazel_dep(name = "rules_shell", version = "0.8.0")
 
 # aspect_rules_lint, via rules_buf, asks for rules_go 0.42.0, which uses the
 # CcInfo symbol that Bazel 9 removed.
@@ -29,6 +30,18 @@ single_version_override(
         "//third_party/rules_rust:0001-Keep-the-crate-extension-in-the-lockfile.patch",
         "//third_party/rules_rust:0002-Keep-the-exec-root-out-of-C-objects-from-build-scripts.patch",
     ],
+)
+
+# rustc links Windows binaries with -lmsvcrt, which in llvm-mingw is the
+# UCRT, but which the llvm module makes msvcrt.dll's import library. The
+# mingw-w64 start-up code is built for the UCRT, so it then calls msvcrt.dll's
+# setvbuf on the UCRT's stderr and crashes before main() when the program
+# starts without standard handles, as from a Scheduled Task. The patch makes
+# -lmsvcrt link the UCRT; //packaging:windows_imports_test checks it.
+single_version_override(
+    module_name = "llvm",
+    patch_strip = 1,
+    patches = ["//third_party/llvm:0001-Link-the-UCRT-for-lmsvcrt-when-the-CRT-is-the-UCRT.patch"],
 )
 
 # A hermetic C/C++ toolchain, which rules_rust also links with. It targets

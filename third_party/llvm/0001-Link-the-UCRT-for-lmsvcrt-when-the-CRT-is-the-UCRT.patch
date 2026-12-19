@@ -1,0 +1,57 @@
+diff --git a/runtimes/mingw/BUILD.bazel b/runtimes/mingw/BUILD.bazel
+index 7b1f831..0cfee96 100644
+--- a/runtimes/mingw/BUILD.bazel
++++ b/runtimes/mingw/BUILD.bazel
+@@ -86,6 +86,17 @@ cc_runtime_stage0_library(
+     ],
+ )
+ 
++# With the UCRT, -lmsvcrt links the UCRT too, as in llvm-mingw, where
++# libmsvcrt.a is a copy of the default CRT. rustc's windows-gnu targets pass
++# -lmsvcrt, and mingw-w64's msvcrt.dll import library (kept out of
++# mingw_import_libraries_directory for the UCRT) would otherwise give the
++# UCRT start-up code msvcrt.dll's setvbuf, malloc and free.
++copy_file(
++    name = "msvcrt_as_ucrt",
++    src = ":ucrt",
++    out = "libmsvcrt.a",
++)
++
+ # Mirror mingw-w64's libucrtbase import lib assembly: merge the DEF-based
+ # import library with the extra object archive. Using llvm-ar directly matches
+ # the MRI result for this simple merge.
+@@ -347,6 +358,7 @@ copy_to_directory(
+             ":msvcrt_extra",
+         ],
+         "//constraints/windows/crt:ucrt": [
++            ":msvcrt_as_ucrt",
+             ":ucrt",
+             ":ucrtbase",
+             ":ucrtbased",
+diff --git a/runtimes/mingw/import_libs.bzl b/runtimes/mingw/import_libs.bzl
+index 1af4437..a234861 100644
+--- a/runtimes/mingw/import_libs.bzl
++++ b/runtimes/mingw/import_libs.bzl
+@@ -140,10 +140,20 @@ def mingw_import_libraries(name, directory):
+         # the generated targets available for direct deps, but do not expose
+         # them via the directory filegroup to avoid shadowing the merged libs.
+         # libws2_32 is merged with additional objects similarly.
+-        if lib_name not in ["ucrtbase", "ucrtbased", "ws2_32", "kernel32"]:
++        if lib_name not in ["ucrtbase", "ucrtbased", "ws2_32", "kernel32", "msvcrt"]:
+             import_targets.append(target)
+ 
++    # libmsvcrt.a is the CRT that -lmsvcrt (which rustc and GCC-style
++    # drivers pass) links, so only the msvcrt flavor gets msvcrt.dll's. With
++    # the UCRT, //runtimes/mingw:mingw_crt_library_search_directory has a
++    # libmsvcrt.a that is the UCRT, as in llvm-mingw. Otherwise the CRT's
++    # start-up code, built for the UCRT, calls msvcrt.dll's stdio and heap
++    # functions on the UCRT's FILEs.
++    msvcrt = ["import_lib_msvcrt"] if "msvcrt" in defs else []
+     native.filegroup(
+         name = name,
+-        srcs = import_targets,
++        srcs = import_targets + select({
++            "@llvm//constraints/windows/crt:msvcrt": msvcrt,
++            "//conditions:default": [],
++        }),
+     )
