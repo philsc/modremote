@@ -144,7 +144,9 @@ pub type BackUpSaves<'a> = &'a dyn Fn() -> Result<Option<PathBuf>>;
 /// download can take minutes, `running` is asked again once it has been
 /// checked. Then, before anything in the game's folder changes, the save
 /// games are backed up with `back_up_saves`; if that fails, nothing is
-/// installed. Like an upload, this uses
+/// installed. Since the copy can take a while too, `running` is asked once
+/// more after it, and a running game then installs nothing but keeps the
+/// saves backup. Like an upload, this uses
 /// [`Game::staging_dir`], so it must not run at the same time as one.
 pub fn install(
     game: &Game,
@@ -210,12 +212,17 @@ fn install_from(
             hex(&pin.sha256)
         )));
     }
+    // Not while the game might be writing the saves.
     if running() {
         return Err(InstallError::Running);
     }
-
     let saves_backup =
         back_up_saves().context("backing up the save games failed, so EML wasn't installed")?;
+    // The copy can take a while, and EML mustn't go in under a running
+    // game. The saves backup stays.
+    if running() {
+        return Err(InstallError::Running);
+    }
 
     let path = game.root.join(DBGHELP);
     let backup = if path.exists() {
@@ -659,6 +666,41 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(matches!(e, InstallError::Running), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
+        assert!(backups(&game).is_empty());
+        assert!(!game.staging_dir().exists());
+    }
+
+    #[test]
+    fn installs_nothing_if_the_game_starts_during_the_saves_backup() {
+        use std::cell::Cell;
+
+        let (_tmp, game) = game();
+        fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
+        let checks = Cell::new(0);
+        let running = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        };
+        let backed_up = Cell::new(false);
+        let back_up = || {
+            assert_eq!(checks.get(), 1);
+            backed_up.set(true);
+            Ok(Some(PathBuf::from("/backups/saves-1")))
+        };
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            fake_download,
+            &running,
+            &back_up,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(e, InstallError::Running), "{e:?}");
+        assert!(backed_up.get());
+        assert_eq!(checks.get(), 2);
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
         assert!(backups(&game).is_empty());
         assert!(!game.staging_dir().exists());
