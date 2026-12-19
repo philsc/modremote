@@ -211,6 +211,25 @@ button:disabled,
   color: var(--bad);
 }
 
+.status .eml {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.status .hint {
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+
+.status .hint code {
+  display: block;
+  margin-top: 0.35rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 .upload {
   display: flex;
   flex-direction: column;

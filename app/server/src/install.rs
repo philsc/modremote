@@ -88,7 +88,7 @@ fn install_from(
     let found = find_mods(staging)?;
     if found.is_empty() {
         return Err(invalid(anyhow::anyhow!(
-            "the zip has no mod.json in it, so it isn't an EML mod (Shroudtopia mods and EML itself can't be installed here)"
+            "the zip has no mod.json in it, so it isn't an EML mod (Shroudtopia mods aren't supported, and EML itself is installed with the button at the top of the page)"
         )));
     }
     let mut mods = Vec::new();

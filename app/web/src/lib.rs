@@ -4,7 +4,9 @@ mod api;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use modremote_core::{MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin};
+use modremote_core::{
+    Eml, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin,
+};
 use wasm_bindgen::prelude::*;
 
 use crate::api::Failure;
@@ -417,7 +419,20 @@ fn Manager() -> impl IntoView {
     };
 
     view! {
-        {move || status.get().map(|s| view! { <StatusBar status=s stale=stale.get() /> })}
+        {move || {
+            status
+                .get()
+                .map(|s| {
+                    view! {
+                        <StatusBar
+                            status=s
+                            stale=stale.get()
+                            locked=Signal::derive(locked)
+                            change=change
+                        />
+                    }
+                })
+        }}
 
         <Show when=move || !no_game()>
             <section class="upload">
@@ -525,7 +540,12 @@ fn ModCard(
 }
 
 #[component]
-fn StatusBar(status: Status, stale: Option<String>) -> impl IntoView {
+fn StatusBar(
+    status: Status,
+    stale: Option<String>,
+    locked: Signal<bool>,
+    change: impl Fn(Action) + Copy + 'static,
+) -> impl IntoView {
     let game = match &status.game_dir {
         None => view! {
             <li class="bad">"Enshrouded's folder wasn't found. Start the server with --game-dir."</li>
@@ -537,16 +557,65 @@ fn StatusBar(status: Status, stale: Option<String>) -> impl IntoView {
         .into_any(),
         Some(_) => view! { <li class="good">"Enshrouded isn't running, so mods can be changed."</li> }.into_any(),
     };
-    let eml = status.game_dir.is_some().then(|| {
-        if status.eml_installed {
-            view! { <li class="good">"EML, the mod loader, is installed."</li> }.into_any()
-        } else {
-            view! {
-                <li class="bad">
-                    "EML, the mod loader, isn't installed, so no mod will load. Put its dbghelp.dll in the game folder."
-                </li>
+    let version = status.eml_version.clone();
+    let install = move |replace: bool| {
+        let version = version.clone();
+        move |_| {
+            let question = if replace {
+                format!(
+                    "Replace the game's dbghelp.dll with EML v{version}, downloaded from GitHub? The old file is kept in mods-backup."
+                )
+            } else {
+                format!("Download EML v{version} from GitHub and install it?")
+            };
+            if api::confirm(&question) {
+                change(Box::pin(api::install_eml(replace)));
             }
-            .into_any()
+        }
+    };
+    let v = &status.eml_version;
+    let eml = status.game_dir.is_some().then(|| match status.eml {
+        Eml::Current => view! {
+            <li class="good">{format!("EML v{v}, the mod loader, is installed.")}</li>
+        }
+        .into_any(),
+        Eml::Dinput8 => view! {
+            <li class="good">"EML, the mod loader, is installed as dinput8.dll."</li>
+        }
+        .into_any(),
+        Eml::Missing => view! {
+            <li class="bad eml">
+                "EML (the Enshrouded Mod Loader) isn't installed, so no mod will load."
+                <button class="primary" on:click=install(false) prop:disabled=move || locked.get()>
+                    {format!("Install EML v{v}")}
+                </button>
+            </li>
+        }
+        .into_any(),
+        Eml::Other => view! {
+            <li class="bad eml">
+                {format!(
+                    "The game's folder has a dbghelp.dll that isn't EML v{v}, maybe an older EML. Mods may not load."
+                )}
+                <button on:click=install(true) prop:disabled=move || locked.get()>
+                    {format!("Replace with EML v{v}")}
+                </button>
+            </li>
+        }
+        .into_any(),
+    });
+    // Under Proton, Wine loads its own DLL of that name unless told not to.
+    let proton = (status.game_dir.is_some() && !status.windows).then(|| {
+        let dll = if status.eml == Eml::Dinput8 {
+            "dinput8"
+        } else {
+            "dbghelp"
+        };
+        view! {
+            <li class="hint">
+                "Under Proton, EML also needs this launch option for Enshrouded in Steam:"
+                <code>{format!("WINEDLLOVERRIDES=\"{dll}=native,builtin\" %command%")}</code>
+            </li>
         }
     });
     let stale = stale.map(|reason| view! { <li class="bad">{reason}</li> });
@@ -555,6 +624,7 @@ fn StatusBar(status: Status, stale: Option<String>) -> impl IntoView {
             {stale}
             {game}
             {eml}
+            {proton}
         </ul>
     }
 }

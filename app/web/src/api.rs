@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use gloo_net::http::{Request, Response};
-use modremote_core::{ApiError, InstallResult, MAX_UPLOAD_BYTES};
+use modremote_core::{ApiError, EmlInstallResult, InstallResult, MAX_UPLOAD_BYTES};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast as _;
@@ -18,6 +18,9 @@ const TIMEOUT_MS: i32 = 20_000;
 /// An upload sends up to [`MAX_UPLOAD_BYTES`], maybe over slow Wi-Fi, and
 /// the server installs it before it answers.
 const UPLOAD_TIMEOUT_MS: i32 = 15 * 60 * 1000;
+/// Installing EML means the PC downloads about 20 MB first, which curl on
+/// the server gives up on after 10 minutes.
+const EML_TIMEOUT_MS: i32 = 11 * 60 * 1000;
 
 /// A request that failed: the server's error, or the network's (status 0).
 #[derive(Clone, Debug)]
@@ -255,6 +258,29 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
         note.push_str(&format!(" Replaced {}.", result.replaced.join(", ")));
     }
     Ok(Some(note))
+}
+
+/// Has the server download and install EML. `replace` says the user
+/// already agreed to replace another `dbghelp.dll`.
+pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
+    let url = if replace {
+        "/api/eml/install?replace=true"
+    } else {
+        "/api/eml/install"
+    };
+    let r = send(
+        EML_TIMEOUT_MS,
+        |s| Request::post(url).abort_signal(Some(s)).build(),
+        read_json::<EmlInstallResult>,
+    )
+    .await?;
+    Ok(Some(match r.backup {
+        Some(backup) => format!(
+            "Installed EML v{}. The old dbghelp.dll was moved to {backup}.",
+            r.version
+        ),
+        None => format!("Installed EML v{}.", r.version),
+    }))
 }
 
 fn js_failure(e: wasm_bindgen::JsValue) -> Failure {
