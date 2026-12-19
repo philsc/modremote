@@ -155,6 +155,18 @@ native_binary(
 
 register_toolchains("//tools/wasm_bindgen:toolchain")
 
+# EML's dbghelp.dll, the one app/server/src/eml.rs pins, for the test that
+# installs it with curl from a local server: tests have no network. Keep
+# both at the same version and hash.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "eml_dbghelp",
+    downloaded_file_path = "dbghelp.dll",
+    sha256 = "038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00f8b0db206a2349fa",
+    urls = ["https://github.com/Brabb3l/kfc-parser/releases/download/v0.2.0/dbghelp.dll"],
+)
+
 # The npm packages, for now only formatters. After editing package.json, run:
 #   bazel run -- @pnpm//:pnpm --dir $PWD install --lockfile-only
 npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")

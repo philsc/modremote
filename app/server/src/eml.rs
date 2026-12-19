@@ -29,18 +29,40 @@ pub const DINPUT8: &str = "dinput8.dll";
 #[derive(Clone, Debug)]
 pub struct Pin {
     pub version: &'static str,
-    pub url: &'static str,
+    pub url: String,
     pub sha256: [u8; 32],
 }
 
 /// EML v0.2.0's `dbghelp.dll`, as published on GitHub on 2026-10-16. To
 /// move to a newer EML, change all three, taking the hash from the
-/// release's assets (`gh api repos/Brabb3l/kfc-parser/releases/latest`).
-pub const PINNED: Pin = Pin {
-    version: "0.2.0",
-    url: "https://github.com/Brabb3l/kfc-parser/releases/download/v0.2.0/dbghelp.dll",
-    sha256: hex32("038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00f8b0db206a2349fa"),
-};
+/// release's assets (`gh api repos/Brabb3l/kfc-parser/releases/latest`),
+/// and change `eml_dbghelp` in MODULE.bazel to match: the tests install
+/// that copy.
+const VERSION: &str = "0.2.0";
+pub const URL: &str = "https://github.com/Brabb3l/kfc-parser/releases/download/v0.2.0/dbghelp.dll";
+const SHA256: [u8; 32] = hex32("038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00f8b0db206a2349fa");
+
+/// Downloads EML from this URL instead of GitHub, e.g. a mirror, or a local
+/// server in the tests, which have no network. The file must still be the
+/// pinned one. The URL is written to `server.log` and shown on the page
+/// when the download fails, so it mustn't hold a password.
+pub const URL_VAR: &str = "MODREMOTE_EML_URL";
+
+/// The pinned EML, downloaded from [`URL_VAR`] if that's set.
+pub fn pinned() -> Pin {
+    pinned_from(std::env::var(URL_VAR).ok())
+}
+
+/// The pinned EML, downloaded from `url` unless that's missing or empty.
+fn pinned_from(url: Option<String>) -> Pin {
+    Pin {
+        version: VERSION,
+        url: url
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| URL.to_owned()),
+        sha256: SHA256,
+    }
+}
 
 /// The most a download may be. EML's DLL is about 20 MB.
 pub const MAX_DOWNLOAD_BYTES: u64 = 128 << 20;
@@ -162,7 +184,7 @@ fn install_from(
     staging: &Path,
 ) -> Result<Option<PathBuf>, InstallError> {
     let new = staging.join(DBGHELP);
-    download(pin.url, &new, MAX_DOWNLOAD_BYTES).map_err(InstallError::Download)?;
+    download(&pin.url, &new, MAX_DOWNLOAD_BYTES).map_err(InstallError::Download)?;
     let hash = sha256_of(&new)?;
     if hash != pin.sha256 {
         return Err(InstallError::Download(anyhow!(
@@ -224,6 +246,11 @@ fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
 /// file safe to use. That's also why, on Windows, a certificate revocation
 /// check that can't be done (e.g. the network blocks the revocation lists)
 /// doesn't fail the download.
+///
+/// An `https://` URL is only followed to other `https://` ones. Plain HTTP
+/// is allowed only when the URL itself is `http://`, which takes setting
+/// [`URL_VAR`], and such a URL may redirect to any HTTP or HTTPS one; the
+/// hash check still applies.
 pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
     match run_curl(url, dest, max, true)? {
         // curl before 7.70 doesn't know the option, and fails before it
@@ -243,9 +270,10 @@ const REVOKE: &str = "--ssl-revoke-best-effort";
 /// Runs curl, returning what it said if it failed. `revoke` asks for
 /// [`REVOKE`] on Windows.
 fn run_curl(url: &str, dest: &Path, max: u64, revoke: bool) -> Result<Result<(), String>> {
+    let proto = protocols(url);
     let mut cmd = Command::new(curl_program());
     cmd.args(["--fail", "--silent", "--show-error", "--location"])
-        .args(["--proto", "=https", "--proto-redir", "=https"])
+        .args(["--proto", proto, "--proto-redir", proto])
         .args(["--connect-timeout", "30", "--max-time", "600"])
         .arg("--max-filesize")
         .arg(max.to_string())
@@ -283,6 +311,19 @@ fn run_curl(url: &str, dest: &Path, max: u64, revoke: bool) -> Result<Result<(),
     Ok(Ok(()))
 }
 
+/// The protocols curl may use for `url` and the redirects from it.
+fn protocols(url: &str) -> &'static str {
+    // curl takes the scheme in any case.
+    if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        "=http,https"
+    } else {
+        "=https"
+    }
+}
+
 /// Windows' own curl, rather than whatever `curl.exe` is found first, which
 /// on Windows includes the server's own folder.
 fn curl_program() -> PathBuf {
@@ -317,7 +358,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Parses 64 hex digits, at compile time for [`PINNED`].
+/// Parses 64 hex digits, at compile time for [`SHA256`].
 const fn hex32(s: &str) -> [u8; 32] {
     const fn digit(c: u8) -> u8 {
         match c {
@@ -343,11 +384,20 @@ pub(crate) mod tests {
 
     pub const FAKE_DLL: &[u8] = b"MZ fake EML";
 
+    #[test]
+    fn plain_http_only_when_asked_for() {
+        assert_eq!(protocols("https://github.com/x"), "=https");
+        assert_eq!(protocols("HTTP://mirror/x"), "=http,https");
+        assert_eq!(protocols("http://mirror/x"), "=http,https");
+        assert_eq!(protocols("ftp://mirror/x"), "=https");
+        assert_eq!(protocols("http"), "=https");
+    }
+
     /// A pin for [`FAKE_DLL`], which [`fake_download`] serves.
     pub fn fake_pin() -> Pin {
         Pin {
             version: "9.9.9",
-            url: "https://example.invalid/dbghelp.dll",
+            url: "https://example.invalid/dbghelp.dll".to_owned(),
             sha256: Sha256::digest(FAKE_DLL).into(),
         }
     }
@@ -382,10 +432,10 @@ pub(crate) mod tests {
     #[test]
     fn the_pinned_hash_parses() {
         assert_eq!(
-            hex(&PINNED.sha256),
+            hex(&SHA256),
             "038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00f8b0db206a2349fa"
         );
-        assert!(PINNED.url.contains(&format!("/v{}/", PINNED.version)));
+        assert!(URL.contains(&format!("/v{VERSION}/")));
     }
 
     #[test]
@@ -503,17 +553,60 @@ pub(crate) mod tests {
         assert!(backups[0].extension().is_some_and(|e| e == "dll"));
     }
 
-    /// Downloads the real pinned EML with curl, to check a new pin. Remote
-    /// test runners have no network, so run it here: `bazel build
-    /// //app/server:server_test --remote_download_toplevel &&
-    /// bazel-bin/app/server/server_test --ignored installs_the_pinned_eml`.
+    /// Serves `body` over HTTP on a free port of 127.0.0.1, to every
+    /// request, and returns the port.
+    fn serve(body: Vec<u8>) -> u16 {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                // Reads the request's head. It's the same for every request.
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        port
+    }
+
     #[test]
-    #[ignore = "downloads 20 MB from GitHub"]
-    fn installs_the_pinned_eml() {
+    fn takes_the_url_from_the_variable() {
+        assert_eq!(pinned_from(None).url, URL);
+        assert_eq!(pinned_from(Some(String::new())).url, URL);
+        assert_eq!(
+            pinned_from(Some("http://x/e.dll".into())).url,
+            "http://x/e.dll"
+        );
+    }
+
+    /// Installs the real pinned EML with curl, downloaded from a local
+    /// server as [`URL_VAR`] would, since tests have no network. Bazel
+    /// fetches the file, checked against its own copy of the hash, as
+    /// `@eml_dbghelp`; the test gets its path from `EML_DBGHELP`.
+    #[test]
+    fn installs_the_pinned_eml_with_curl() {
+        let path =
+            std::env::var("EML_DBGHELP").expect("run with bazel test, which sets EML_DBGHELP");
+        let dll = fs::read(&path).unwrap();
+        let port = serve(dll);
+        let pin = pinned_from(Some(format!("http://127.0.0.1:{port}/dbghelp.dll")));
+
         let (_tmp, game) = game();
         let checker = Checker::default();
-        install(&game, &checker, &PINNED, curl, &stopped, false).unwrap();
-        assert_eq!(checker.check(&game, &PINNED).unwrap(), Eml::Current);
+        install(&game, &checker, &pin, curl, &stopped, false).unwrap();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
     }
 
     #[test]

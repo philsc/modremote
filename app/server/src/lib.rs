@@ -68,6 +68,10 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     let lan_url = lan_ip()
         .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
         .map(|ip| format!("http://{}:{}", ip, opts.listen.port()));
+    let eml_pin = eml::pinned();
+    if eml_pin.url != eml::URL {
+        log::info(format!("downloading EML from {}", eml_pin.url));
+    }
     let state = Arc::new(routes::AppState {
         game: game_dir.map(mods::Game::new),
         auth,
@@ -76,7 +80,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         game_running: game::running,
         changes: Default::default(),
         eml: Default::default(),
-        eml_pin: eml::PINNED,
+        eml_pin,
         download: eml::curl,
     });
 
