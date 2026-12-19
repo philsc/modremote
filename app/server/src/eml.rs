@@ -244,7 +244,7 @@ fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
 ///
 /// An `https://` URL is only followed to other `https://` ones. Plain HTTP
 /// is allowed only when the URL itself is `http://`, which takes setting
-/// [`URL_VAR`].
+/// [`URL_VAR`], and such a URL may still redirect to `https://`.
 pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
     match run_curl(url, dest, max, true)? {
         // curl before 7.70 doesn't know the option, and fails before it
@@ -264,11 +264,7 @@ const REVOKE: &str = "--ssl-revoke-best-effort";
 /// Runs curl, returning what it said if it failed. `revoke` asks for
 /// [`REVOKE`] on Windows.
 fn run_curl(url: &str, dest: &Path, max: u64, revoke: bool) -> Result<Result<(), String>> {
-    let proto = if url.starts_with("http://") {
-        "=http"
-    } else {
-        "=https"
-    };
+    let proto = protocols(url);
     let mut cmd = Command::new(curl_program());
     cmd.args(["--fail", "--silent", "--show-error", "--location"])
         .args(["--proto", proto, "--proto-redir", proto])
@@ -307,6 +303,19 @@ fn run_curl(url: &str, dest: &Path, max: u64, revoke: bool) -> Result<Result<(),
         }));
     }
     Ok(Ok(()))
+}
+
+/// The protocols curl may use for `url` and the redirects from it.
+fn protocols(url: &str) -> &'static str {
+    // curl takes the scheme in any case.
+    if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        "=http,https"
+    } else {
+        "=https"
+    }
 }
 
 /// Windows' own curl, rather than whatever `curl.exe` is found first, which
@@ -368,6 +377,15 @@ pub(crate) mod tests {
     use super::*;
 
     pub const FAKE_DLL: &[u8] = b"MZ fake EML";
+
+    #[test]
+    fn plain_http_only_when_asked_for() {
+        assert_eq!(protocols("https://github.com/x"), "=https");
+        assert_eq!(protocols("HTTP://mirror/x"), "=http,https");
+        assert_eq!(protocols("http://mirror/x"), "=http,https");
+        assert_eq!(protocols("ftp://mirror/x"), "=https");
+        assert_eq!(protocols("http"), "=https");
+    }
 
     /// A pin for [`FAKE_DLL`], which [`fake_download`] serves.
     pub fn fake_pin() -> Pin {
