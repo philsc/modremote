@@ -595,6 +595,8 @@ async fn install_eml(
     }
 }
 
+const SAVES_RUNNING: &str = "Enshrouded is running and may be writing its saves, so quit it first.";
+
 /// Copies the save games into a new folder in `save-backups/`. Refused
 /// while the game runs, which could be writing them. It needs no game
 /// folder: on Windows, the saves can be found without one.
@@ -604,20 +606,29 @@ async fn back_up_saves(
 ) -> ApiResult<Json<SavesBackupResult>> {
     require_login(&state, &headers)?;
     let changes = state.changes.clone().lock_owned().await;
-    refuse_while_running(
-        &state,
-        "Enshrouded is running and may be writing its saves, so quit it first.",
-    )
-    .await?;
-    let backup = {
+    refuse_while_running(&state, SAVES_RUNNING).await?;
+    let (backup, started) = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
-            saves::back_up(&state.saves, &state.save_backups_dir)
+            let backup = saves::back_up(&state.saves, &state.save_backups_dir)?;
+            // The copy can take a while, and a game that started during
+            // it may have been in the middle of writing a save.
+            let started = backup.is_some() && (state.game_running)();
+            anyhow::Ok((backup, started))
         })
         .await
         .map_err(anyhow::Error::from)??
     };
+    if let (Some(b), true) = (&backup, started) {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "Enshrouded started while the save games were being backed up to {}, so the backup may hold a half-written save. Quit the game and back up again.",
+                b.display()
+            ),
+        ));
+    }
     Ok(Json(SavesBackupResult {
         backup: backup.map(|p| p.display().to_string()),
     }))
@@ -1252,5 +1263,38 @@ mod tests {
         let c = no_game.log_in().await;
         let (status, _, body) = no_game.send(PHONE, with(&c, backup())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn warns_if_the_game_starts_during_a_saves_backup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Not running for the check before the copy, running after it.
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let h = harness(|| CHECKS.fetch_add(1, Ordering::SeqCst) > 0);
+        let c = h.log_in().await;
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::post("/api/saves/backup")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let e: ApiError = serde_json::from_str(&body).unwrap();
+        assert!(e.error.contains("started while"), "{body}");
+        let dirs: Vec<_> = std::fs::read_dir(&h.state.save_backups_dir)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert!(
+            e.error.contains(&*dirs[0].path().display().to_string()),
+            "{body}"
+        );
     }
 }

@@ -54,6 +54,15 @@ impl Failure {
         }
     }
 
+    /// Adds `note` to a timeout's message, e.g. that the server may still
+    /// finish what it was asked to do.
+    fn note_if_timeout(mut self, note: &str) -> Failure {
+        if self.status == 0 && self.message == Failure::timeout().message {
+            self.message = format!("{} {note}", self.message);
+        }
+        self
+    }
+
     /// The server answered with success, but its body couldn't be read.
     fn bad_answer(status: u16, e: impl std::fmt::Display) -> Failure {
         Failure {
@@ -305,7 +314,11 @@ pub async fn back_up_saves() -> Result<Option<String>, Failure> {
         },
         read_json::<SavesBackupResult>,
     )
-    .await?;
+    .await
+    // The server doesn't stop when the page gives up.
+    .map_err(|f| {
+        f.note_if_timeout("The backup may still finish on the PC, in a new folder in save-backups.")
+    })?;
     Ok(Some(match r.backup {
         Some(dir) => format!("Backed up the save games to {dir}."),
         None => "No save games were found, so there was nothing to back up.".into(),
