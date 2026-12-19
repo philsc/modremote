@@ -54,8 +54,10 @@ Enshrouded runs, since the game could be writing its saves.
 
 Every one of these that exists is copied:
 
-- `saved-games/`: the game's own `<user>\Saved Games\Enshrouded`, or on
-  Linux the same folder in Proton's prefix,
+- `saved-games/`: the game's own `<user>\Saved Games\Enshrouded`, both
+  where Windows says the Saved Games folder is (e.g. moved into OneDrive)
+  and in the usual place (as `saved-games-2/` if both exist), or on Linux
+  the same folder in Proton's prefix,
   `steamapps/compatdata/1203620/pfx/drive_c/users/steamuser/Saved Games/Enshrouded`
   in the library the game is in.
 - `steam-userdata-<account>/`: Steam Cloud's copy,

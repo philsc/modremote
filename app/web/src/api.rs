@@ -20,12 +20,13 @@ const TIMEOUT_MS: i32 = 20_000;
 /// An upload sends up to [`MAX_UPLOAD_BYTES`], maybe over slow Wi-Fi, and
 /// the server installs it before it answers.
 const UPLOAD_TIMEOUT_MS: i32 = 15 * 60 * 1000;
-/// Installing EML means the PC downloads about 20 MB first, which curl on
-/// the server gives up on after 10 minutes.
-const EML_TIMEOUT_MS: i32 = 11 * 60 * 1000;
 /// Copying the save games, which can be hundreds of MB with several
 /// worlds and Steam Cloud's copies, on a slow disk.
 const SAVES_TIMEOUT_MS: i32 = 5 * 60 * 1000;
+/// Installing EML means the PC downloads about 20 MB first, which curl on
+/// the server gives up on after 10 minutes, and then backs up the save
+/// games.
+const EML_TIMEOUT_MS: i32 = 11 * 60 * 1000 + SAVES_TIMEOUT_MS;
 
 /// A request that failed: the server's error, or the network's (status 0).
 #[derive(Clone, Debug)]

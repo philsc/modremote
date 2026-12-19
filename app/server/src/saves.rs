@@ -1,11 +1,11 @@
 //! Backing up Enshrouded's save games, before EML is installed or when
 //! asked to.
 //!
-//! The game keeps its saves in `<user>\Saved Games\Enshrouded` (under
-//! Proton, the same folder inside the game's Wine prefix), and Steam Cloud
-//! keeps its copy in `Steam/userdata/<account>/1203620`. Which of them
-//! holds the saves depends on the setup, so every one that exists is
-//! copied.
+//! The game keeps its saves in `<user>\Saved Games\Enshrouded`, wherever
+//! Windows has that folder (under Proton, the same folder inside the game's
+//! Wine prefix), and Steam Cloud keeps its copy in
+//! `Steam/userdata/<account>/1203620`. Which of them holds the saves
+//! depends on the setup, so every one that exists is copied.
 
 use std::fs;
 use std::io;
@@ -27,13 +27,67 @@ pub struct Locations {
     pub steam_roots: Vec<PathBuf>,
 }
 
+/// Where Windows says the user's Saved Games folder is.
+#[cfg(windows)]
+fn known_saved_games() -> Option<PathBuf> {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt as _;
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    // FOLDERID_SavedGames, {4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}.
+    const SAVED_GAMES: Guid = Guid(
+        0x4C5C_32FF,
+        0xBB9D,
+        0x43B0,
+        [0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4],
+    );
+
+    #[link(name = "shell32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: *mut c_void,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(p: *mut c_void);
+    }
+
+    let mut path = std::ptr::null_mut();
+    // SAFETY: the arguments are as documented; `path` is freed below, which
+    // it must be even if the call fails, and read only if it succeeded, as
+    // a NUL-terminated string.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&SAVED_GAMES, 0, std::ptr::null_mut(), &mut path);
+        let dir = (hr >= 0 && !path.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, len)))
+        });
+        CoTaskMemFree(path.cast());
+        dir
+    }
+}
+
 impl Locations {
     /// The usual places for the game in `game_root`.
     pub fn for_game(game_root: &Path) -> Locations {
         let mut saved_games = Vec::new();
+        // Saved Games can be moved, e.g. by OneDrive's folder backup, so
+        // Windows is asked where it is. The usual place is also checked, in
+        // case the saves stayed behind.
         #[cfg(windows)]
-        if let Some(home) = dirs::home_dir() {
-            saved_games.push(home.join("Saved Games").join("Enshrouded"));
+        for dir in known_saved_games()
+            .into_iter()
+            .chain(dirs::home_dir().map(|h| h.join("Saved Games")))
+        {
+            let dir = dir.join("Enshrouded");
+            if !saved_games.contains(&dir) {
+                saved_games.push(dir);
+            }
         }
         // Under Proton, the prefix is in the library the game is in, which
         // is two folders up from `steamapps/common/Enshrouded`.
