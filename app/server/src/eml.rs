@@ -121,8 +121,9 @@ pub enum InstallError {
     /// EML is there as `dinput8.dll`, which is left alone.
     Dinput8,
     /// The game was started while the download ran, so nothing was
-    /// installed.
-    Running,
+    /// installed. Holds where the saves were backed up, if that happened
+    /// before the game was noticed.
+    Running { saves_backup: Option<PathBuf> },
     /// The download failed, or isn't the pinned file.
     Download(anyhow::Error),
     /// The PC couldn't do its part, e.g. write to the game's folder.
@@ -146,7 +147,8 @@ pub type BackUpSaves<'a> = &'a dyn Fn() -> Result<Option<PathBuf>>;
 /// games are backed up with `back_up_saves`; if that fails, nothing is
 /// installed. Since the copy can take a while too, `running` is asked once
 /// more after it, and a running game then installs nothing but keeps the
-/// saves backup. Like an upload, this uses
+/// saves backup. Any failure after the saves were backed up says where
+/// they went. Like an upload, this uses
 /// [`Game::staging_dir`], so it must not run at the same time as one.
 pub fn install(
     game: &Game,
@@ -214,14 +216,35 @@ fn install_from(
     }
     // Not while the game might be writing the saves.
     if running() {
-        return Err(InstallError::Running);
+        return Err(InstallError::Running { saves_backup: None });
     }
     let saves_backup =
         back_up_saves().context("backing up the save games failed, so EML wasn't installed")?;
-    // The copy can take a while, and EML mustn't go in under a running
-    // game. The saves backup stays.
+    // The saves backup stays whatever happens next, so a failure says
+    // where it is.
+    replace_dbghelp(game, running, &new)
+        .map(|backup| (backup, saves_backup.clone()))
+        .map_err(|e| match (e, saves_backup) {
+            (InstallError::Running { .. }, saves_backup) => InstallError::Running { saves_backup },
+            (InstallError::Other(e), Some(b)) => InstallError::Other(e.context(format!(
+                "EML wasn't installed, but the save games were backed up to {}",
+                b.display()
+            ))),
+            (e, _) => e,
+        })
+}
+
+/// Moves `new` into the game's folder as `dbghelp.dll`, backing up the
+/// old one, and returns where that went.
+fn replace_dbghelp(
+    game: &Game,
+    running: &dyn Fn() -> bool,
+    new: &Path,
+) -> Result<Option<PathBuf>, InstallError> {
+    // The saves copy can take a while, and EML mustn't go in under a
+    // running game.
     if running() {
-        return Err(InstallError::Running);
+        return Err(InstallError::Running { saves_backup: None });
     }
 
     let path = game.root.join(DBGHELP);
@@ -230,7 +253,7 @@ fn install_from(
     } else {
         None
     };
-    if let Err(e) = mods::rename(&new, &path) {
+    if let Err(e) = mods::rename(new, &path) {
         let mut msg = format!("moving the new {DBGHELP} into {}: {e}", game.root.display());
         if let Some(b) = &backup
             && mods::rename(b, &path).is_err()
@@ -242,7 +265,7 @@ fn install_from(
         }
         return Err(anyhow!(msg).into());
     }
-    Ok((backup, saves_backup))
+    Ok(backup)
 }
 
 /// Moves the old `dbghelp.dll` into `mods-backup/` and returns where it
@@ -665,7 +688,10 @@ pub(crate) mod tests {
             true,
         )
         .unwrap_err();
-        assert!(matches!(e, InstallError::Running), "{e:?}");
+        assert!(
+            matches!(e, InstallError::Running { saves_backup: None }),
+            "{e:?}"
+        );
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
         assert!(backups(&game).is_empty());
         assert!(!game.staging_dir().exists());
@@ -698,7 +724,13 @@ pub(crate) mod tests {
             true,
         )
         .unwrap_err();
-        assert!(matches!(e, InstallError::Running), "{e:?}");
+        let InstallError::Running {
+            saves_backup: Some(b),
+        } = e
+        else {
+            panic!("{e:?}");
+        };
+        assert_eq!(b, Path::new("/backups/saves-1"));
         assert!(backed_up.get());
         assert_eq!(checks.get(), 2);
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");

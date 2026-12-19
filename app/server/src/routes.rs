@@ -578,7 +578,16 @@ async fn install_eml(
                 eml::DINPUT8
             ),
         )),
-        Err(eml::InstallError::Running) => Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING)),
+        Err(eml::InstallError::Running { saves_backup }) => Err(AppError::new(
+            StatusCode::CONFLICT,
+            match saves_backup {
+                Some(b) => format!(
+                    "{MODS_RUNNING} The save games were backed up to {} first.",
+                    b.display()
+                ),
+                None => MODS_RUNNING.to_owned(),
+            },
+        )),
         Err(eml::InstallError::Download(e)) => {
             Err(AppError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
         }
