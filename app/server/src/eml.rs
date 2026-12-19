@@ -44,7 +44,8 @@ const SHA256: [u8; 32] = hex32("038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00
 
 /// Downloads EML from this URL instead of GitHub, e.g. a mirror, or a local
 /// server in the tests, which have no network. The file must still be the
-/// pinned one.
+/// pinned one. The URL is written to `server.log` and shown on the page
+/// when the download fails, so it mustn't hold a password.
 pub const URL_VAR: &str = "MODREMOTE_EML_URL";
 
 /// The pinned EML, downloaded from [`URL_VAR`] if that's set.
