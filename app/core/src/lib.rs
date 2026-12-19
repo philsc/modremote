@@ -82,10 +82,12 @@ pub enum Eml {
     Missing,
     /// `dbghelp.dll` is the EML version the server installs.
     Current,
-    /// `dbghelp.dll` is some other file, e.g. an older EML.
+    /// `dbghelp.dll` is some other file, e.g. another EML version or
+    /// another tool's DLL.
     Other,
-    /// Only `dinput8.dll` is there, the name EML's docs suggest if
-    /// `dbghelp.dll` gives trouble. The server leaves it alone.
+    /// `dinput8.dll` is there, the name EML's docs suggest if `dbghelp.dll`
+    /// gives trouble or another tool uses it, and `dbghelp.dll` isn't the
+    /// pinned EML. The server leaves both alone.
     Dinput8,
     /// The server couldn't tell, e.g. because `dbghelp.dll` couldn't be
     /// read. Its log says why.

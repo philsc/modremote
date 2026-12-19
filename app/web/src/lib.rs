@@ -563,7 +563,7 @@ fn StatusBar(
         move |_| {
             let question = if replace {
                 format!(
-                    "Replace the game's dbghelp.dll with EML v{version}, downloaded from GitHub? The old file is kept in mods-backup."
+                    "Replace the game's dbghelp.dll with EML v{version}, downloaded from GitHub? If the old file is a newer EML, this is a downgrade. The old file is kept in mods-backup."
                 )
             } else {
                 format!("Download EML v{version} from GitHub and install it?")
@@ -593,9 +593,9 @@ fn StatusBar(
         }
         .into_any(),
         Eml::Other => view! {
-            <li class="bad eml">
+            <li class="hint eml">
                 {format!(
-                    "The game's folder has a dbghelp.dll that isn't EML v{v}, maybe an older EML. Mods may not load."
+                    "The game's folder has a dbghelp.dll that isn't EML v{v}. It may be another EML version, or another tool's DLL."
                 )}
                 <button on:click=install(true) prop:disabled=move || locked.get()>
                     {format!("Replace with EML v{v}")}

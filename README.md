@@ -33,11 +33,12 @@ with `curl`, which Windows 10 and 11 come with (on Linux, install your
 distribution's `curl`). The download must match the SHA-256 pinned in
 Mod Remote, so a newer EML comes with a newer Mod Remote.
 
-- If the game's folder has a different `dbghelp.dll`, e.g. an older EML, the
-  page offers to replace it. The old file goes to
+- If the game's folder has a different `dbghelp.dll`, e.g. another EML version
+  or another tool's DLL, the page offers to replace it. The old file goes to
   `<game>/mods-backup/dbghelp-<time>.dll`.
 - If EML is installed as `dinput8.dll`, which EML's docs suggest when
-  `dbghelp.dll` gives trouble, it's left alone.
+  `dbghelp.dll` gives trouble or another tool uses it, it's left alone, and so
+  is any `dbghelp.dll` next to it.
 
 ## Security
 

@@ -57,7 +57,18 @@ pub struct Checker {
 }
 
 impl Checker {
+    /// EML as `dinput8.dll` counts unless `dbghelp.dll` is the pinned EML,
+    /// since that name is for when another tool already uses `dbghelp.dll`.
     pub fn check(&self, game: &Game, pin: &Pin) -> Result<Eml> {
+        let dbghelp = self.check_dbghelp(game, pin);
+        if !matches!(dbghelp, Ok(Eml::Current)) && game.root.join(DINPUT8).is_file() {
+            return Ok(Eml::Dinput8);
+        }
+        dbghelp
+    }
+
+    /// What `dbghelp.dll` is, leaving `dinput8.dll` out.
+    fn check_dbghelp(&self, game: &Game, pin: &Pin) -> Result<Eml> {
         let path = game.root.join(DBGHELP);
         match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => {
@@ -75,13 +86,7 @@ impl Checker {
                 Ok(if current { Eml::Current } else { Eml::Other })
             }
             Ok(_) => Ok(Eml::Other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Ok(if game.root.join(DINPUT8).is_file() {
-                    Eml::Dinput8
-                } else {
-                    Eml::Missing
-                })
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Eml::Missing),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
@@ -362,12 +367,18 @@ pub(crate) mod tests {
         assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Missing);
         fs::write(game.root.join(DINPUT8), "MZ").unwrap();
         assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Dinput8);
+        // EML as dinput8.dll next to another tool's dbghelp.dll.
         fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Dinput8);
+        fs::remove_file(game.root.join(DINPUT8)).unwrap();
         assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Other);
         // A different size, so the cache sees the change whatever the
         // filesystem's timestamp resolution.
         fs::write(game.root.join(DBGHELP), FAKE_DLL).unwrap();
         assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
+        // The pinned dbghelp.dll is what loads, whatever else is there.
+        fs::write(game.root.join(DINPUT8), "MZ").unwrap();
         assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
     }
 
@@ -443,5 +454,11 @@ pub(crate) mod tests {
         let e = install(&game, &Checker::default(), &fake_pin(), fake_download, true).unwrap_err();
         assert!(matches!(e, InstallError::Dinput8), "{e:?}");
         assert!(!game.root.join(DBGHELP).exists());
+
+        // So is another tool's dbghelp.dll next to it.
+        fs::write(game.root.join(DBGHELP), "MZ other").unwrap();
+        let e = install(&game, &Checker::default(), &fake_pin(), fake_download, true).unwrap_err();
+        assert!(matches!(e, InstallError::Dinput8), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ other");
     }
 }
