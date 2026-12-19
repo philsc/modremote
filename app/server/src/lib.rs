@@ -9,6 +9,7 @@ pub mod install;
 pub mod log;
 pub mod mods;
 pub mod routes;
+pub mod saves;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -72,6 +73,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     if eml_pin.url != eml::URL {
         log::info(format!("downloading EML from {}", eml_pin.url));
     }
+    let saves = saves::Locations::for_game(game_dir.as_deref().unwrap_or(std::path::Path::new("")));
     let state = Arc::new(routes::AppState {
         game: game_dir.map(mods::Game::new),
         auth,
@@ -82,6 +84,8 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         eml: Default::default(),
         eml_pin,
         download: eml::curl,
+        saves,
+        save_backups_dir: opts.config_dir.join("save-backups"),
     });
 
     let listener = tokio::net::TcpListener::bind(opts.listen)

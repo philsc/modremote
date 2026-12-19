@@ -1,0 +1,269 @@
+//! Backing up Enshrouded's save games, before EML is installed or when
+//! asked to.
+//!
+//! The game keeps its saves in `<user>\Saved Games\Enshrouded` (under
+//! Proton, the same folder inside the game's Wine prefix), and Steam Cloud
+//! keeps its copy in `Steam/userdata/<account>/1203620`. Which of them
+//! holds the saves depends on the setup, so every one that exists is
+//! copied.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+
+/// Enshrouded's Steam app id, which names its folders in Steam's userdata
+/// and Proton's compatdata.
+const APP_ID: &str = "1203620";
+
+/// Where the saves may be.
+#[derive(Clone, Debug)]
+pub struct Locations {
+    /// The game's own save folders that may exist.
+    pub saved_games: Vec<PathBuf>,
+    /// The Steam installs whose `userdata` may hold Steam Cloud's copy.
+    pub steam_roots: Vec<PathBuf>,
+}
+
+impl Locations {
+    /// The usual places for the game in `game_root`.
+    pub fn for_game(game_root: &Path) -> Locations {
+        let mut saved_games = Vec::new();
+        #[cfg(windows)]
+        if let Some(home) = dirs::home_dir() {
+            saved_games.push(home.join("Saved Games").join("Enshrouded"));
+        }
+        // Under Proton, the prefix is in the library the game is in, which
+        // is two folders up from `steamapps/common/Enshrouded`.
+        #[cfg(not(windows))]
+        if let Some(steamapps) = game_root.parent().and_then(Path::parent) {
+            saved_games.push(
+                steamapps
+                    .join("compatdata")
+                    .join(APP_ID)
+                    .join("pfx/drive_c/users/steamuser/Saved Games/Enshrouded"),
+            );
+        }
+        #[cfg(windows)]
+        let _ = game_root;
+        Locations {
+            saved_games,
+            steam_roots: crate::gamedir::steam_roots(),
+        }
+    }
+
+    /// The folders that exist now, each with the name its copy gets in a
+    /// backup. A folder reached two ways, e.g. through `~/.steam/steam`,
+    /// which links to `~/.local/share/Steam`, is listed once.
+    pub fn sources(&self) -> Vec<(String, PathBuf)> {
+        let mut found = Vec::new();
+        for dir in &self.saved_games {
+            found.push(("saved-games".to_owned(), dir.clone()));
+        }
+        for root in &self.steam_roots {
+            let Ok(accounts) = fs::read_dir(root.join("userdata")) else {
+                continue;
+            };
+            let mut accounts: Vec<_> = accounts.flatten().map(|e| e.path()).collect();
+            accounts.sort();
+            for account in accounts {
+                let id = account
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                found.push((format!("steam-userdata-{id}"), account.join(APP_ID)));
+            }
+        }
+
+        let mut seen = Vec::new();
+        let mut names = Vec::new();
+        let mut sources = Vec::new();
+        for (name, dir) in found {
+            if !dir.is_dir() {
+                continue;
+            }
+            let real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if seen.contains(&real) {
+                continue;
+            }
+            seen.push(real);
+            let mut unique = name.clone();
+            let mut n = 2;
+            while names.contains(&unique) {
+                unique = format!("{name}-{n}");
+                n += 1;
+            }
+            names.push(unique.clone());
+            sources.push((unique, dir));
+        }
+        sources
+    }
+}
+
+/// Copies every save folder in `locations` into a new folder in
+/// `backups_dir` and returns it, or `None` if there was no save folder to
+/// copy. A backup that fails partway is removed.
+pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<PathBuf>> {
+    let sources = locations.sources();
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    fs::create_dir_all(backups_dir)
+        .with_context(|| format!("creating {}", backups_dir.display()))?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut dest = backups_dir.join(format!("saves-{secs}"));
+    let mut n = 1;
+    // create_dir, not create_dir_all, so that two backups in the same
+    // second can't share a folder.
+    loop {
+        match fs::create_dir(&dest) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                dest = backups_dir.join(format!("saves-{secs}-{n}"));
+                n += 1;
+            }
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
+        }
+    }
+    let copied = sources.iter().try_for_each(|(name, dir)| {
+        copy_dir(dir, &dest.join(name)).with_context(|| format!("backing up {}", dir.display()))
+    });
+    if let Err(e) = copied {
+        let _ = fs::remove_dir_all(&dest);
+        return Err(e);
+    }
+    Ok(Some(dest))
+}
+
+/// Copies the folder `from` to the new folder `to`. Links are left out:
+/// saves have none, and following one could copy far more than the saves.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry.with_context(|| format!("reading {}", from.display()))?;
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target).with_context(|| {
+                format!("copying {} to {}", entry.path().display(), target.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Save folders in `tmp`: the game's own, and Steam Cloud's for two
+    /// accounts, one of them without Enshrouded.
+    pub fn fake_saves(tmp: &Path) -> Locations {
+        let saved = tmp.join("Saved Games/Enshrouded");
+        fs::create_dir_all(&saved).unwrap();
+        fs::write(saved.join("3ad85aea"), "world").unwrap();
+        fs::write(saved.join("enshrouded_local.json"), "{}").unwrap();
+        let steam = tmp.join("Steam");
+        let remote = steam.join("userdata/111").join(APP_ID).join("remote");
+        fs::create_dir_all(&remote).unwrap();
+        fs::write(remote.join("3ad85aea-1"), "cloud world").unwrap();
+        fs::create_dir_all(steam.join("userdata/222/730")).unwrap();
+        Locations {
+            saved_games: vec![saved, tmp.join("missing")],
+            steam_roots: vec![steam, tmp.join("no-steam")],
+        }
+    }
+
+    #[test]
+    fn copies_every_save_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let locations = fake_saves(tmp.path());
+        let backups = tmp.path().join("save-backups");
+        let dest = back_up(&locations, &backups).unwrap().unwrap();
+        assert_eq!(dest.parent(), Some(backups.as_path()));
+        assert_eq!(
+            fs::read_to_string(dest.join("saved-games/3ad85aea")).unwrap(),
+            "world"
+        );
+        assert!(dest.join("saved-games/enshrouded_local.json").is_file());
+        assert_eq!(
+            fs::read_to_string(dest.join("steam-userdata-111/remote/3ad85aea-1")).unwrap(),
+            "cloud world"
+        );
+        assert!(!dest.join("steam-userdata-222").exists());
+
+        // A second backup in the same second gets its own folder.
+        let again = back_up(&locations, &backups).unwrap().unwrap();
+        assert_ne!(again, dest);
+        assert!(again.join("saved-games/3ad85aea").is_file());
+    }
+
+    #[test]
+    fn nothing_to_back_up_is_no_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let locations = Locations {
+            saved_games: vec![tmp.path().join("missing")],
+            steam_roots: vec![tmp.path().join("no-steam")],
+        };
+        let backups = tmp.path().join("save-backups");
+        assert_eq!(back_up(&locations, &backups).unwrap(), None);
+        assert!(!backups.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lists_a_linked_steam_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut locations = fake_saves(tmp.path());
+        let link = tmp.path().join("steam-link");
+        std::os::unix::fs::symlink(tmp.path().join("Steam"), &link).unwrap();
+        locations.steam_roots.push(link);
+        let names: Vec<_> = locations.sources().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["saved-games", "steam-userdata-111"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_backup_is_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let locations = fake_saves(tmp.path());
+        let unreadable = tmp
+            .path()
+            .join("Steam/userdata/111")
+            .join(APP_ID)
+            .join("remote");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway, and then there is nothing to test.
+        if fs::read_dir(&unreadable).is_ok() {
+            return;
+        }
+        let backups = tmp.path().join("save-backups");
+        let e = back_up(&locations, &backups).unwrap_err();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(format!("{e:#}").contains("backing up"), "{e:#}");
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn looks_in_the_proton_prefix() {
+        let l = Locations::for_game(Path::new("/lib/steamapps/common/Enshrouded"));
+        assert_eq!(
+            l.saved_games,
+            [PathBuf::from(
+                "/lib/steamapps/compatdata/1203620/pfx/drive_c/users/steamuser/Saved Games/Enshrouded"
+            )]
+        );
+    }
+}

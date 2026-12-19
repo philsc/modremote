@@ -3,7 +3,9 @@
 use std::future::Future;
 
 use gloo_net::http::{Request, Response};
-use modremote_core::{ApiError, EmlInstallResult, InstallResult, MAX_UPLOAD_BYTES};
+use modremote_core::{
+    ApiError, EmlInstallResult, InstallResult, MAX_UPLOAD_BYTES, SavesBackupResult,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast as _;
@@ -21,6 +23,9 @@ const UPLOAD_TIMEOUT_MS: i32 = 15 * 60 * 1000;
 /// Installing EML means the PC downloads about 20 MB first, which curl on
 /// the server gives up on after 10 minutes.
 const EML_TIMEOUT_MS: i32 = 11 * 60 * 1000;
+/// Copying the save games, which can be hundreds of MB with several
+/// worlds and Steam Cloud's copies, on a slow disk.
+const SAVES_TIMEOUT_MS: i32 = 5 * 60 * 1000;
 
 /// A request that failed: the server's error, or the network's (status 0).
 #[derive(Clone, Debug)]
@@ -274,12 +279,31 @@ pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
         read_json::<EmlInstallResult>,
     )
     .await?;
+    let mut note = format!("Installed EML v{}.", r.version);
+    if let Some(saves) = r.saves_backup {
+        note.push_str(&format!(" The save games were backed up to {saves} first."));
+    }
+    if let Some(backup) = r.backup {
+        note.push_str(&format!(" The old dbghelp.dll was moved to {backup}."));
+    }
+    Ok(Some(note))
+}
+
+/// Has the server copy the save games into a new backup folder.
+pub async fn back_up_saves() -> Result<Option<String>, Failure> {
+    let r = send(
+        SAVES_TIMEOUT_MS,
+        |s| {
+            Request::post("/api/saves/backup")
+                .abort_signal(Some(s))
+                .build()
+        },
+        read_json::<SavesBackupResult>,
+    )
+    .await?;
     Ok(Some(match r.backup {
-        Some(backup) => format!(
-            "Installed EML v{}. The old dbghelp.dll was moved to {backup}.",
-            r.version
-        ),
-        None => format!("Installed EML v{}.", r.version),
+        Some(dir) => format!("Backed up the save games to {dir}."),
+        None => "No save games were found, so there was nothing to back up.".into(),
     }))
 }
 

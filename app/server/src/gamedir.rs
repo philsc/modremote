@@ -21,7 +21,7 @@ pub fn is_game_dir(dir: &Path) -> bool {
 }
 
 /// Where Steam itself may be installed.
-fn steam_roots() -> Vec<PathBuf> {
+pub(crate) fn steam_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(windows)]
     {

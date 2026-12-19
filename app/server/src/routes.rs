@@ -13,7 +13,7 @@ use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use modremote_core::{
     ApiError, EmlInstallResult, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo,
-    PinRequest, Session, Status, valid_pin,
+    PinRequest, SavesBackupResult, Session, Status, valid_pin,
 };
 use serde::Deserialize;
 
@@ -21,6 +21,7 @@ use crate::auth::{Auth, LoginError, SetupError};
 use crate::eml;
 use crate::install::{self, InstallError};
 use crate::mods::Game;
+use crate::saves;
 
 const COOKIE: &str = "modremote_session";
 
@@ -53,6 +54,11 @@ pub struct AppState {
     pub eml_pin: eml::Pin,
     /// How EML is downloaded. Tests don't use the network.
     pub download: eml::Download,
+    /// Where the game's saves may be.
+    pub saves: saves::Locations,
+    /// Where save backups go: `save-backups/` in the config folder, which,
+    /// unlike the game's folder, uninstalling the game doesn't delete.
+    pub save_backups_dir: std::path::PathBuf,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -67,6 +73,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}/disable", post(disable))
         .route("/api/mods/{folder}", delete(delete_mod))
         .route("/api/eml/install", post(install_eml))
+        .route("/api/saves/backup", post(back_up_saves))
         .route(
             "/api/upload",
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
@@ -530,6 +537,7 @@ async fn install_eml(
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
             let game = state.game.as_ref().expect("checked by require_stopped");
+            let back_up_saves = || saves::back_up(&state.saves, &state.save_backups_dir);
             eml::install(
                 game,
                 &state.eml,
@@ -538,6 +546,7 @@ async fn install_eml(
                 // The download can take minutes, so the game is checked
                 // again before its folder changes.
                 &state.game_running,
+                &back_up_saves,
                 query.replace,
             )
         })
@@ -570,6 +579,29 @@ async fn install_eml(
         }
         Err(eml::InstallError::Other(e)) => Err(e.into()),
     }
+}
+
+/// Copies the save games into a new folder in `save-backups/`. Refused
+/// while the game runs, which could be writing them.
+async fn back_up_saves(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<SavesBackupResult>> {
+    require_login(&state, &headers)?;
+    let changes = state.changes.clone().lock_owned().await;
+    require_stopped(&state).await?;
+    let backup = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _changes = changes;
+            saves::back_up(&state.saves, &state.save_backups_dir)
+        })
+        .await
+        .map_err(anyhow::Error::from)??
+    };
+    Ok(Json(SavesBackupResult {
+        backup: backup.map(|p| p.display().to_string()),
+    }))
 }
 
 #[cfg(test)]
@@ -609,6 +641,8 @@ mod tests {
             eml: Default::default(),
             eml_pin: crate::eml::tests::fake_pin(),
             download: crate::eml::tests::fake_download,
+            saves: crate::saves::tests::fake_saves(tmp.path()),
+            save_backups_dir: tmp.path().join("save-backups"),
         });
         Harness {
             _tmp: tmp,
@@ -1140,6 +1174,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
         assert_eq!(r.backup, None);
+        let saves = r.saves_backup.expect("the saves were backed up");
+        assert!(
+            std::path::Path::new(&saves)
+                .join("saved-games/3ad85aea")
+                .is_file()
+        );
         assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
 
         std::fs::write(h.game.root.join("dbghelp.dll"), "MZ old").unwrap();
@@ -1161,5 +1201,29 @@ mod tests {
         let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
         assert!(r.backup.is_some());
         assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
+    }
+
+    #[tokio::test]
+    async fn backs_up_saves_on_request() {
+        let h = harness(|| false);
+        let backup = || {
+            Request::post("/api/saves/backup")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, _, _) = h.send(PHONE, backup()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let c = h.log_in().await;
+        let (status, _, body) = h.send(PHONE, with(&c, backup())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: SavesBackupResult = serde_json::from_str(&body).unwrap();
+        let dir = std::path::PathBuf::from(r.backup.unwrap());
+        assert!(dir.join("steam-userdata-111/remote/3ad85aea-1").is_file());
+
+        let running = harness(|| true);
+        let c = running.log_in().await;
+        let (status, _, body) = running.send(PHONE, with(&c, backup())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
     }
 }

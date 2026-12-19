@@ -450,6 +450,18 @@ fn Manager() -> impl IntoView {
                 <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
             </section>
 
+            <section class="saves">
+                <button
+                    on:click=move |_| change(Box::pin(api::back_up_saves()))
+                    prop:disabled=locked
+                >
+                    "Back up save games"
+                </button>
+                <p class="muted">
+                    "Copies the save games into a new folder in Mod Remote's save-backups, which is also done before EML is installed. Old backups are kept until you delete them."
+                </p>
+            </section>
+
             {move || match mods.get() {
                 None => view! { <p class="muted">"Loading…"</p> }.into_any(),
                 Some(list) if list.is_empty() => view! {

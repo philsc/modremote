@@ -101,6 +101,17 @@ pub struct EmlInstallResult {
     pub version: String,
     /// Where the `dbghelp.dll` it replaced was moved, if there was one.
     pub backup: Option<String>,
+    /// Where the save games were backed up first, if any were found.
+    #[serde(default)]
+    pub saves_backup: Option<String>,
+}
+
+/// What backing up the save games did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavesBackupResult {
+    /// The folder the saves were copied to, or none if no save folder was
+    /// found.
+    pub backup: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

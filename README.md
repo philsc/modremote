@@ -39,6 +39,29 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
 - If EML is installed as `dinput8.dll`, which EML's docs suggest when
   `dbghelp.dll` gives trouble or another tool uses it, it's left alone, and so
   is any `dbghelp.dll` next to it.
+- The save games are backed up first (see below). If that fails, EML isn't
+  installed.
+
+### Backing up save games
+
+Before EML is installed, and whenever you press **Back up save games**, the
+save games are copied into a new folder,
+`save-backups/saves-<time>/` in Mod Remote's config folder
+(`%APPDATA%\modremote` or `~/.config/modremote`). That folder survives
+uninstalling the game, which deletes the game's folder. Nothing deletes old
+backups, so delete them once you don't need them. It's refused while
+Enshrouded runs, since the game could be writing its saves.
+
+Every one of these that exists is copied:
+
+- `saved-games/`: the game's own `<user>\Saved Games\Enshrouded`, or on
+  Linux the same folder in Proton's prefix,
+  `steamapps/compatdata/1203620/pfx/drive_c/users/steamuser/Saved Games/Enshrouded`
+  in the library the game is in.
+- `steam-userdata-<account>/`: Steam Cloud's copy,
+  `Steam/userdata/<account>/1203620`, for each Steam account on the PC.
+
+To restore, quit the game and Steam, and copy a folder's contents back.
 
 ## Security
 
