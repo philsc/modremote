@@ -1,5 +1,6 @@
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # What to copy to each PC, as a folder with the binary under its installed
 # name. Each builds the server for its own platform, whatever --platforms
@@ -46,4 +47,20 @@ copy_to_directory(
         "windows/": "",
         "windows_server/": "",
     },
+)
+
+# The Windows build must take its C runtime from the UCRT alone; see the
+# llvm override in MODULE.bazel.
+sh_test(
+    name = "windows_imports_test",
+    size = "small",
+    srcs = ["windows_imports_test.sh"],
+    args = [
+        "$(rootpath @llvm//tools:llvm-readobj)",
+        "$(rootpath :windows_server)",
+    ],
+    data = [
+        ":windows_server",
+        "@llvm//tools:llvm-readobj",
+    ],
 )
