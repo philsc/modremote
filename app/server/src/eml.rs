@@ -39,7 +39,7 @@ pub struct Pin {
 /// and change `eml_dbghelp` in MODULE.bazel to match: the tests install
 /// that copy.
 const VERSION: &str = "0.2.0";
-const URL: &str = "https://github.com/Brabb3l/kfc-parser/releases/download/v0.2.0/dbghelp.dll";
+pub const URL: &str = "https://github.com/Brabb3l/kfc-parser/releases/download/v0.2.0/dbghelp.dll";
 const SHA256: [u8; 32] = hex32("038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00f8b0db206a2349fa");
 
 /// Downloads EML from this URL instead of GitHub, e.g. a mirror, or a local
@@ -49,10 +49,14 @@ pub const URL_VAR: &str = "MODREMOTE_EML_URL";
 
 /// The pinned EML, downloaded from [`URL_VAR`] if that's set.
 pub fn pinned() -> Pin {
+    pinned_from(std::env::var(URL_VAR).ok())
+}
+
+/// The pinned EML, downloaded from `url` unless that's missing or empty.
+fn pinned_from(url: Option<String>) -> Pin {
     Pin {
         version: VERSION,
-        url: std::env::var(URL_VAR)
-            .ok()
+        url: url
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| URL.to_owned()),
         sha256: SHA256,
@@ -244,7 +248,8 @@ fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
 ///
 /// An `https://` URL is only followed to other `https://` ones. Plain HTTP
 /// is allowed only when the URL itself is `http://`, which takes setting
-/// [`URL_VAR`], and such a URL may still redirect to `https://`.
+/// [`URL_VAR`], and such a URL may redirect to any HTTP or HTTPS one; the
+/// hash check still applies.
 pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
     match run_curl(url, dest, max, true)? {
         // curl before 7.70 doesn't know the option, and fails before it
@@ -575,8 +580,18 @@ pub(crate) mod tests {
         port
     }
 
-    /// Installs the real pinned EML with curl, downloaded through
-    /// [`URL_VAR`] from a local server, since tests have no network. Bazel
+    #[test]
+    fn takes_the_url_from_the_variable() {
+        assert_eq!(pinned_from(None).url, URL);
+        assert_eq!(pinned_from(Some(String::new())).url, URL);
+        assert_eq!(
+            pinned_from(Some("http://x/e.dll".into())).url,
+            "http://x/e.dll"
+        );
+    }
+
+    /// Installs the real pinned EML with curl, downloaded from a local
+    /// server as [`URL_VAR`] would, since tests have no network. Bazel
     /// fetches the file, checked against its own copy of the hash, as
     /// `@eml_dbghelp`; the test gets its path from `EML_DBGHELP`.
     #[test]
@@ -585,12 +600,7 @@ pub(crate) mod tests {
             std::env::var("EML_DBGHELP").expect("run with bazel test, which sets EML_DBGHELP");
         let dll = fs::read(&path).unwrap();
         let port = serve(dll);
-        // SAFETY: no other test reads or writes the environment, and the
-        // ones running meanwhile only use std, whose environment access is
-        // locked.
-        unsafe { std::env::set_var(URL_VAR, format!("http://127.0.0.1:{port}/dbghelp.dll")) };
-        let pin = pinned();
-        assert_eq!(pin.url, format!("http://127.0.0.1:{port}/dbghelp.dll"));
+        let pin = pinned_from(Some(format!("http://127.0.0.1:{port}/dbghelp.dll")));
 
         let (_tmp, game) = game();
         let checker = Checker::default();

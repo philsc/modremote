@@ -69,7 +69,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
         .map(|ip| format!("http://{}:{}", ip, opts.listen.port()));
     let eml_pin = eml::pinned();
-    if std::env::var_os(eml::URL_VAR).is_some_and(|u| !u.is_empty()) {
+    if eml_pin.url != eml::URL {
         log::info(format!("downloading EML from {}", eml_pin.url));
     }
     let state = Arc::new(routes::AppState {

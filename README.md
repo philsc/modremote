@@ -168,7 +168,8 @@ too.
 
 `MODREMOTE_EML_URL`, if set, is where EML is downloaded from instead of
 GitHub, e.g. a mirror. The file must still match the pinned SHA-256. The
-tests use it to serve EML from a local server, since they have no network.
+tests download EML the same way from a local server, since they have no
+network.
 
 ## Build
 
