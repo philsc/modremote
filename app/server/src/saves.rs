@@ -162,6 +162,28 @@ impl Locations {
     }
 }
 
+/// `secs` since 1970 as a UTC time that sorts in order and can be in a
+/// file name, e.g. `2026-12-19_14-03-05Z`.
+fn utc(secs: u64) -> String {
+    let (days, secs) = (secs / 86400, secs % 86400);
+    // Howard Hinnant's civil_from_days, for days since 1970-01-01.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}_{:02}-{:02}-{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
 /// Copies every save folder in `locations` into a new folder in
 /// `backups_dir` and returns it, or `None` if there was no save folder to
 /// copy. A backup that fails partway is removed.
@@ -176,7 +198,8 @@ pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<PathB
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut dest = backups_dir.join(format!("saves-{secs}"));
+    let time = utc(secs);
+    let mut dest = backups_dir.join(format!("saves-{time}"));
     let mut n = 1;
     // create_dir, not create_dir_all, so that two backups in the same
     // second can't share a folder.
@@ -184,7 +207,7 @@ pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<PathB
         match fs::create_dir(&dest) {
             Ok(()) => break,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                dest = backups_dir.join(format!("saves-{secs}-{n}"));
+                dest = backups_dir.join(format!("saves-{time}-{n}"));
                 n += 1;
             }
             Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
@@ -224,6 +247,13 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn names_backups_by_utc_time() {
+        assert_eq!(utc(0), "1970-01-01_00-00-00Z");
+        assert_eq!(utc(951_825_600), "2000-02-29_12-00-00Z");
+        assert_eq!(utc(1_798_207_385), "2026-12-25_14-03-05Z");
+    }
 
     /// Save folders in `tmp`: the game's own, and Steam Cloud's for two
     /// accounts, one of them without Enshrouded.

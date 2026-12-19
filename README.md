@@ -46,7 +46,7 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
 
 Before EML is installed, and whenever you press **Back up save games**, the
 save games are copied into a new folder,
-`save-backups/saves-<time>/` in Mod Remote's config folder
+`save-backups/saves-<UTC time>/` in Mod Remote's config folder
 (`%APPDATA%\modremote` or `~/.config/modremote`). That folder survives
 uninstalling the game, which deletes the game's folder. Nothing deletes old
 backups, so delete them once you don't need them. It's refused while
