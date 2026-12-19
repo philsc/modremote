@@ -166,6 +166,10 @@ The Windows build has no console, so `--help` and mistakes in the options
 go to `%APPDATA%\modremote\server.log` instead. The options are listed here
 too.
 
+`MODREMOTE_EML_URL`, if set, is where EML is downloaded from instead of
+GitHub, e.g. a mirror. The file must still match the pinned SHA-256. The
+tests use it to serve EML from a local server, since they have no network.
+
 ## Build
 
 Everything builds with Bazel on Linux, including the Windows `.exe`. The C
