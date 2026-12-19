@@ -79,11 +79,21 @@ modremote --listen 127.0.0.1:8787 --proxied-as modremote.example.home
 ```
 
 Requests for that name are then let through, but changes only from
-`https://modremote.example.home`. The proxy has to set `X-Forwarded-For`,
-which Caddy and nginx do: a request that carries it never counts as the
-PC's, so phones coming through the proxy can't set the PIN and their wrong
-PINs count toward the wait. A browser on the PC that opens
-`http://localhost:8787` directly still counts as the PC.
+`https://modremote.example.home`. A request for that name, or one that
+carries `X-Forwarded-For`, never counts as the PC's, so phones coming
+through the proxy can't set the PIN and their wrong PINs count toward the
+wait. A browser on the PC that opens `http://localhost:8787` directly still
+counts as the PC.
+
+The proxy has to pass on the name it was asked for in `Host`. Caddy's
+`reverse_proxy` does that and sets `X-Forwarded-For` as it is. nginx needs
+both set in the `location`:
+
+```
+proxy_pass http://127.0.0.1:8787;
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
 
 ## Install on Windows
 

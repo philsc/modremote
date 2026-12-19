@@ -146,7 +146,7 @@ fn origin_matches(headers: &HeaderMap, host: &Authority, proxied_as: Option<&str
     let Some(authority) = origin.authority() else {
         return false;
     };
-    if proxied_as.is_some_and(|p| host.as_str().eq_ignore_ascii_case(p)) {
+    if proxied_as.is_some_and(|p| host.host().eq_ignore_ascii_case(p)) {
         return origin.scheme_str() == Some("https")
             && authority.as_str().eq_ignore_ascii_case(host.as_str());
     }
@@ -277,17 +277,33 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
 /// PC's LAN address, when the server listens only there). A TCP client
 /// can't fake its address, since it has to finish the handshake.
 ///
-/// A request that a reverse proxy passed on carries `X-Forwarded-For`, and
-/// comes from the proxy, which may well be on this PC: it is from whoever
-/// the proxy serves, so it never counts as the PC's. A proxy has to set the
-/// header itself rather than pass on a client's, as Caddy and nginx do;
-/// a client that sends one directly only gives up being local.
-fn is_local(peer: Peer, headers: &HeaderMap) -> bool {
-    if headers.contains_key("x-forwarded-for") {
+/// A request that a reverse proxy passed on comes from the proxy, which may
+/// well be on this PC: it is from whoever the proxy serves, so it never
+/// counts as the PC's. It is told by its `Host` being the `--proxied-as`
+/// name, which only the proxy sends (the PC's own browser uses `localhost`
+/// or an address), or by its carrying `X-Forwarded-For`. The `Host` holds
+/// even for a proxy that sets no `X-Forwarded-For`; the header covers a
+/// proxy that passes on a different name. A proxy has to set the header
+/// itself rather than pass on a client's, as Caddy does; a client that
+/// sends one directly only gives up being local.
+fn is_local(peer: Peer, headers: &HeaderMap, proxied_as: Option<&str>) -> bool {
+    if headers.contains_key("x-forwarded-for") || for_proxied_name(headers, proxied_as) {
         return false;
     }
     let remote = peer.remote.ip().to_canonical();
     remote.is_loopback() || remote == peer.local.ip().to_canonical()
+}
+
+/// Whether the request's `Host` is the `--proxied-as` name, with any port.
+fn for_proxied_name(headers: &HeaderMap, proxied_as: Option<&str>) -> bool {
+    let Some(proxied_as) = proxied_as else {
+        return false;
+    };
+    headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<Authority>().ok())
+        .is_some_and(|h| h.host().eq_ignore_ascii_case(proxied_as))
 }
 
 async fn session(
@@ -295,7 +311,7 @@ async fn session(
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
 ) -> Json<Session> {
-    let local = is_local(peer, &headers);
+    let local = is_local(peer, &headers, state.proxied_as.as_deref());
     Json(Session {
         logged_in: logged_in(&state, &headers),
         needs_setup: state.auth.needs_setup(),
@@ -310,7 +326,7 @@ async fn setup(
     headers: HeaderMap,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    if !is_local(peer, &headers) {
+    if !is_local(peer, &headers, state.proxied_as.as_deref()) {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
             "the PIN can only be set from a browser on the PC that runs the server",
@@ -335,7 +351,10 @@ async fn login(
     headers: HeaderMap,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    match state.auth.login(&req.pin, is_local(peer, &headers)) {
+    match state.auth.login(
+        &req.pin,
+        is_local(peer, &headers, state.proxied_as.as_deref()),
+    ) {
         Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
         Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
         Err(LoginError::Locked(secs)) => Err(AppError::new(
@@ -1261,6 +1280,44 @@ mod tests {
         ));
         let (status, _, _) = h.send(LOCAL, req).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // On another port, the origin still has to be HTTPS.
+        std::fs::create_dir_all(h.game.enabled_dir().join("bags")).unwrap();
+        for (origin, want) in [
+            ("http://modremote.example.home:8443", StatusCode::FORBIDDEN),
+            (
+                "https://modremote.example.home:8443",
+                StatusCode::NO_CONTENT,
+            ),
+        ] {
+            let mut req = proxied(with(
+                &cookie,
+                Request::delete("/api/mods/bags")
+                    .body(Body::empty())
+                    .unwrap(),
+            ));
+            req.headers_mut().insert(
+                header::HOST,
+                HeaderValue::from_static("modremote.example.home:8443"),
+            );
+            req.headers_mut()
+                .insert(header::ORIGIN, HeaderValue::from_static(origin));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, want, "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_proxied_name_is_not_the_pc_without_x_forwarded_for() {
+        let h = harness(|| false);
+        for host in ["modremote.example.home", "Modremote.Example.Home:8443"] {
+            let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (status, _, body) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}: {body}");
+        }
+        assert!(h.state.auth.needs_setup());
     }
 
     #[tokio::test]

@@ -56,8 +56,9 @@ struct Args {
     /// The name a reverse proxy on this PC serves the page under over
     /// HTTPS, e.g. modremote.example.home: requests for it are let
     /// through, and phones are told to open https://NAME/. The proxy has to
-    /// set X-Forwarded-For (Caddy and nginx do), which is how a phone's
-    /// request through it is told from the PC's own.
+    /// pass on the Host it was asked for (Caddy does; nginx needs
+    /// `proxy_set_header Host $host;`), which is how a phone's request
+    /// through it is told from the PC's own.
     #[arg(long, value_name = "NAME")]
     proxied_as: Option<String>,
     /// Don't open the setup page in a browser when no PIN is set.
