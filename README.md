@@ -68,6 +68,23 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
 
 Don't forward the port to the internet: the page uses plain HTTP.
 
+### Behind a reverse proxy
+
+To serve the page over HTTPS under a name, run a reverse proxy such as
+Caddy on the PC, have the program listen on the loopback alone, and tell it
+the name:
+
+```
+modremote --listen 127.0.0.1:8787 --proxied-as modremote.example.home
+```
+
+Requests for that name are then let through, but changes only from
+`https://modremote.example.home`. The proxy has to set `X-Forwarded-For`,
+which Caddy and nginx do: a request that carries it never counts as the
+PC's, so phones coming through the proxy can't set the PIN and their wrong
+PINs count toward the wait. A browser on the PC that opens
+`http://localhost:8787` directly still counts as the PC.
+
 ## Install on Windows
 
 1. Copy `modremote.exe`, `install.ps1` and `uninstall.ps1` to the PC,
@@ -159,6 +176,8 @@ program until it restarts.
 --config-dir <DIR>   where the PIN and sessions are kept, and on Windows the log
                      (default: %APPDATA%\modremote or ~/.config/modremote)
 --no-browser         don't open the PIN setup page on start
+--proxied-as <NAME>  the name a reverse proxy on this PC serves the page under
+                     over HTTPS (see "Behind a reverse proxy")
 --reset-pin          forget the PIN and log out every device, then exit
 ```
 

@@ -53,6 +53,9 @@ pub struct AppState {
     pub eml_pin: eml::Pin,
     /// How EML is downloaded. Tests don't use the network.
     pub download: eml::Download,
+    /// The name a reverse proxy on this PC serves the page under over
+    /// HTTPS (`--proxied-as`), which the host check then lets through.
+    pub proxied_as: Option<String>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -86,27 +89,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         );
     }
     router
-        .with_state(state)
-        .layer(middleware::from_fn(check_host))
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, check_host))
 }
 
 /// Refuses requests for any host but `localhost` or an IP address, which
-/// is how the page is opened. Otherwise a web page the user visits could
-/// point its own name at 127.0.0.1 (DNS rebinding) and send requests that
-/// look as if they came from the PC, e.g. to set the PIN.
+/// is how the page is opened, or the `--proxied-as` name. Otherwise a web
+/// page the user visits could point its own name at 127.0.0.1 (DNS
+/// rebinding) and send requests that look as if they came from the PC,
+/// e.g. to set the PIN.
 ///
 /// Also refuses changes sent from another origin. `SameSite` cookies ignore
 /// the port, so a page served by another program on the same address would
 /// otherwise get to send the session cookie with an upload or a delete,
 /// which need no CORS preflight.
-async fn check_host(req: Request, next: Next) -> Response {
+async fn check_host(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.parse::<Authority>().ok())
         .or_else(|| req.uri().authority().cloned());
-    let Some(host) = host.filter(|h| host_allowed(h.host())) else {
+    let proxied_as = state.proxied_as.as_deref();
+    let Some(host) = host.filter(|h| host_allowed(h.host(), proxied_as)) else {
         return AppError::new(
             StatusCode::FORBIDDEN,
             "open the page by the PC's IP address or as localhost",
@@ -114,7 +119,7 @@ async fn check_host(req: Request, next: Next) -> Response {
         .into_response();
     };
     let reads = req.method() == Method::GET || req.method() == Method::HEAD;
-    if !reads && !origin_matches(req.headers(), &host) {
+    if !reads && !origin_matches(req.headers(), &host, proxied_as) {
         return AppError::new(
             StatusCode::FORBIDDEN,
             "changes are only accepted from this server's own page",
@@ -125,22 +130,36 @@ async fn check_host(req: Request, next: Next) -> Response {
 }
 
 /// Whether the request has no `Origin` (it isn't from a browser) or one
-/// for `host`.
-fn origin_matches(headers: &HeaderMap, host: &Authority) -> bool {
+/// for `host`. The `--proxied-as` name is only served over HTTPS, so for
+/// it the origin has to be `https://` as well.
+fn origin_matches(headers: &HeaderMap, host: &Authority, proxied_as: Option<&str>) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
-    origin
+    let Some(origin) = origin
         .to_str()
         .ok()
         .and_then(|o| o.parse::<axum::http::Uri>().ok())
-        .and_then(|o| o.authority().cloned())
-        .is_some_and(|o| o.as_str().eq_ignore_ascii_case(host.as_str()))
+    else {
+        return false;
+    };
+    let Some(authority) = origin.authority() else {
+        return false;
+    };
+    if proxied_as.is_some_and(|p| host.as_str().eq_ignore_ascii_case(p)) {
+        return origin.scheme_str() == Some("https")
+            && authority.as_str().eq_ignore_ascii_case(host.as_str());
+    }
+    authority.as_str().eq_ignore_ascii_case(host.as_str())
 }
 
-fn host_allowed(host: &str) -> bool {
+/// `localhost`, an IP address, or the `--proxied-as` name. Like the others,
+/// with any port: it is the name a rebinding page can't take.
+fn host_allowed(host: &str, proxied_as: Option<&str>) -> bool {
     let ip = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost") || ip.parse::<std::net::IpAddr>().is_ok()
+    host.eq_ignore_ascii_case("localhost")
+        || ip.parse::<std::net::IpAddr>().is_ok()
+        || proxied_as.is_some_and(|p| host.eq_ignore_ascii_case(p))
 }
 
 pub struct AppError(StatusCode, ApiError);
@@ -257,7 +276,16 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
 /// the very address it connected to (e.g. a browser on the PC opening the
 /// PC's LAN address, when the server listens only there). A TCP client
 /// can't fake its address, since it has to finish the handshake.
-fn is_local(peer: Peer) -> bool {
+///
+/// A request that a reverse proxy passed on carries `X-Forwarded-For`, and
+/// comes from the proxy, which may well be on this PC: it is from whoever
+/// the proxy serves, so it never counts as the PC's. A proxy has to set the
+/// header itself rather than pass on a client's, as Caddy and nginx do;
+/// a client that sends one directly only gives up being local.
+fn is_local(peer: Peer, headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-forwarded-for") {
+        return false;
+    }
     let remote = peer.remote.ip().to_canonical();
     remote.is_loopback() || remote == peer.local.ip().to_canonical()
 }
@@ -267,7 +295,7 @@ async fn session(
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
 ) -> Json<Session> {
-    let local = is_local(peer);
+    let local = is_local(peer, &headers);
     Json(Session {
         logged_in: logged_in(&state, &headers),
         needs_setup: state.auth.needs_setup(),
@@ -279,9 +307,10 @@ async fn session(
 async fn setup(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    if !is_local(peer) {
+    if !is_local(peer, &headers) {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
             "the PIN can only be set from a browser on the PC that runs the server",
@@ -303,9 +332,10 @@ async fn setup(
 async fn login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    match state.auth.login(&req.pin, is_local(peer)) {
+    match state.auth.login(&req.pin, is_local(peer, &headers)) {
         Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
         Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
         Err(LoginError::Locked(secs)) => Err(AppError::new(
@@ -609,6 +639,7 @@ mod tests {
             eml: Default::default(),
             eml_pin: crate::eml::tests::fake_pin(),
             download: crate::eml::tests::fake_download,
+            proxied_as: Some(PROXIED_AS.into()),
         });
         Harness {
             _tmp: tmp,
@@ -655,6 +686,22 @@ mod tests {
     const PHONE: [u8; 4] = [192, 168, 1, 50];
     /// The PC's LAN address, which a browser on the PC can connect from too.
     const PC: [u8; 4] = [192, 168, 1, 2];
+    /// The harness's --proxied-as.
+    const PROXIED_AS: &str = "modremote.example.home";
+
+    /// A request as a reverse proxy on the PC passes it on from a phone.
+    fn proxied(mut req: Request<Body>) -> Request<Body> {
+        let headers = req.headers_mut();
+        headers.insert(header::HOST, HeaderValue::from_static(PROXIED_AS));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.168.1.50"));
+        if req.method() != Method::GET {
+            req.headers_mut().insert(
+                header::ORIGIN,
+                HeaderValue::from_static("https://modremote.example.home"),
+            );
+        }
+        req
+    }
 
     fn json_post(uri: &str, body: &str) -> Request<Body> {
         Request::post(uri)
@@ -1161,5 +1208,92 @@ mod tests {
         let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
         assert!(r.backup.is_some());
         assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
+    }
+
+    #[tokio::test]
+    async fn serves_the_proxied_name() {
+        let h = harness(|| false);
+        let cookie = h.log_in().await;
+        std::fs::create_dir_all(h.game.enabled_dir().join("bags")).unwrap();
+        let req = proxied(with(
+            &cookie,
+            Request::get("/api/mods").body(Body::empty()).unwrap(),
+        ));
+        let (status, _, _) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A name under it, or one it starts, is another host.
+        for host in [
+            "x.modremote.example.home",
+            "modremote.example.home.evil.example",
+        ] {
+            let mut req = Request::get("/api/session").body(Body::empty()).unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
+        }
+
+        // Changes need the page's own origin, over HTTPS.
+        for origin in [
+            "http://modremote.example.home",
+            "https://modremote.example.home:8443",
+            "https://evil.example",
+            "null",
+        ] {
+            let mut req = proxied(with(
+                &cookie,
+                Request::delete("/api/mods/bags")
+                    .body(Body::empty())
+                    .unwrap(),
+            ));
+            req.headers_mut()
+                .insert(header::ORIGIN, HeaderValue::from_static(origin));
+            let (status, _, _) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        }
+        assert!(h.game.enabled_dir().join("bags").is_dir());
+        let req = proxied(with(
+            &cookie,
+            Request::delete("/api/mods/bags")
+                .body(Body::empty())
+                .unwrap(),
+        ));
+        let (status, _, _) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn proxied_requests_are_not_the_pcs() {
+        let h = harness(|| false);
+        // Over loopback, but passed on by a proxy: no PIN setup.
+        let (status, _, _) = h
+            .send(LOCAL, proxied(json_post("/api/setup", r#"{"pin":"1234"}"#)))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(h.state.auth.needs_setup());
+        let req = proxied(Request::get("/api/session").body(Body::empty()).unwrap());
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(!s.setup_allowed && s.lan_url.is_none());
+
+        // And wrong PINs through it count toward the lockout.
+        h.log_in().await;
+        for _ in 0..5 {
+            let (status, _, _) = h
+                .send(LOCAL, proxied(json_post("/api/login", r#"{"pin":"0000"}"#)))
+                .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = h
+            .send(LOCAL, proxied(json_post("/api/login", r#"{"pin":"1234"}"#)))
+            .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // The PC itself, not through the proxy, still gets in.
+        let (status, _, _) = h
+            .send(LOCAL, json_post("/api/login", r#"{"pin":"1234"}"#))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 }

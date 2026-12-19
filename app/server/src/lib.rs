@@ -26,6 +26,8 @@ pub struct Options {
     pub config_dir: PathBuf,
     /// Open the setup page in a browser when no PIN is set yet.
     pub open_browser: bool,
+    /// The name a reverse proxy on this PC serves the page under over HTTPS.
+    pub proxied_as: Option<String>,
 }
 
 /// The folder settings are kept in by default.
@@ -65,9 +67,13 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     let needs_setup = auth.needs_setup();
     // Only an address the server listens on is any use to the phone.
     let listen_ip = opts.listen.ip();
-    let lan_url = lan_ip()
-        .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
-        .map(|ip| format!("http://{}:{}", ip, opts.listen.port()));
+    // Behind a proxy, the phone opens the proxy's name.
+    let lan_url = match &opts.proxied_as {
+        Some(name) => Some(format!("https://{name}/")),
+        None => lan_ip()
+            .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
+            .map(|ip| format!("http://{}:{}", ip, opts.listen.port())),
+    };
     let eml_pin = eml::pinned();
     if eml_pin.url != eml::URL {
         log::info(format!("downloading EML from {}", eml_pin.url));
@@ -82,6 +88,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         eml: Default::default(),
         eml_pin,
         download: eml::curl,
+        proxied_as: opts.proxied_as,
     });
 
     let listener = tokio::net::TcpListener::bind(opts.listen)

@@ -53,6 +53,13 @@ struct Args {
     /// Where to keep the PIN and sessions, and on Windows the log.
     #[arg(long)]
     config_dir: Option<PathBuf>,
+    /// The name a reverse proxy on this PC serves the page under over
+    /// HTTPS, e.g. modremote.example.home: requests for it are let
+    /// through, and phones are told to open https://NAME/. The proxy has to
+    /// set X-Forwarded-For (Caddy and nginx do), which is how a phone's
+    /// request through it is told from the PC's own.
+    #[arg(long, value_name = "NAME")]
+    proxied_as: Option<String>,
     /// Don't open the setup page in a browser when no PIN is set.
     #[arg(long)]
     no_browser: bool,
@@ -97,6 +104,7 @@ fn run(args: Args, config_dir: PathBuf) -> Result<()> {
         listen: args.listen,
         config_dir,
         open_browser: !args.no_browser,
+        proxied_as: args.proxied_as,
     };
     tokio::runtime::Runtime::new()?.block_on(modremote_server::serve(opts, ASSETS))
 }
