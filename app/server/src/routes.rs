@@ -12,12 +12,13 @@ use axum::routing::{delete, get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use modremote_core::{
-    ApiError, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo, PinRequest,
-    Session, Status, valid_pin,
+    ApiError, EmlInstallResult, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo,
+    PinRequest, Session, Status, valid_pin,
 };
 use serde::Deserialize;
 
 use crate::auth::{Auth, LoginError, SetupError};
+use crate::eml;
 use crate::install::{self, InstallError};
 use crate::mods::Game;
 
@@ -44,8 +45,14 @@ pub struct AppState {
     pub lan_url: Option<String>,
     /// Whether the game is running. Tests replace the real check.
     pub game_running: fn() -> bool,
-    /// Held while mods are changed, so that changes don't interleave.
+    /// Held while mods or EML are changed, so that changes don't
+    /// interleave.
     pub changes: Arc<tokio::sync::Mutex<()>>,
+    pub eml: Arc<eml::Checker>,
+    /// The EML release that is installed. Tests use a fake one.
+    pub eml_pin: eml::Pin,
+    /// How EML is downloaded. Tests don't use the network.
+    pub download: eml::Download,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -59,6 +66,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}/enable", post(enable))
         .route("/api/mods/{folder}/disable", post(disable))
         .route("/api/mods/{folder}", delete(delete_mod))
+        .route("/api/eml/install", post(install_eml))
         .route(
             "/api/upload",
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
@@ -204,13 +212,13 @@ async fn require_stopped(state: &AppState) -> ApiResult<&Game> {
         .await
         .map_err(|e| anyhow::Error::from(e).context("checking whether Enshrouded is running"))?;
     if running {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            "Enshrouded is running. It only reads mods when it starts, so quit it first.",
-        ));
+        return Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING));
     }
     Ok(game)
 }
+
+const MODS_RUNNING: &str =
+    "Enshrouded is running. It only reads mods when it starts, so quit it first.";
 
 fn with_cookie(token: &str) -> [(header::HeaderName, HeaderValue); 1] {
     let cookie = format!("{COOKIE}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict");
@@ -334,10 +342,28 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl 
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Json<Status>> {
     require_login(&state, &headers)?;
     let check = state.game_running;
+    // Telling which EML is there may mean hashing it. If that fails, the
+    // rest of the status is still worth showing.
+    let eml = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || match &state.game {
+            Some(game) => state.eml.check(game, &state.eml_pin),
+            None => Ok(modremote_core::Eml::Missing),
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+        .unwrap_or_else(|e| {
+            crate::log::info(format!("couldn't tell which EML is installed: {e:#}"));
+            modremote_core::Eml::Unknown
+        })
+    };
     Ok(Json(Status {
         game_dir: state.game.as_ref().map(|g| g.root.display().to_string()),
-        eml_installed: state.game.as_ref().is_some_and(Game::eml_installed),
+        eml,
+        eml_version: state.eml_pin.version.to_owned(),
         game_running: tokio::task::spawn_blocking(check).await.unwrap_or(false),
+        windows: cfg!(windows),
     }))
 }
 
@@ -487,6 +513,65 @@ async fn upload(
     }
 }
 
+/// Downloads and installs the pinned EML. With `?replace=true`, another
+/// `dbghelp.dll` is moved to `mods-backup/` first.
+async fn install_eml(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<UploadQuery>,
+) -> ApiResult<Json<EmlInstallResult>> {
+    require_login(&state, &headers)?;
+    // As with an upload, the lock goes with the install, which goes on even
+    // if the client goes away.
+    let changes = state.changes.clone().lock_owned().await;
+    require_stopped(&state).await?;
+    let result = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _changes = changes;
+            let game = state.game.as_ref().expect("checked by require_stopped");
+            eml::install(
+                game,
+                &state.eml,
+                &state.eml_pin,
+                state.download,
+                // The download can take minutes, so the game is checked
+                // again before its folder changes.
+                &state.game_running,
+                query.replace,
+            )
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    };
+    match result {
+        Ok(r) => Ok(Json(r)),
+        Err(eml::InstallError::Conflict) => Err(AppError(
+            StatusCode::CONFLICT,
+            ApiError {
+                error: format!(
+                    "the game's folder already has a {} that isn't EML v{}",
+                    eml::DBGHELP,
+                    state.eml_pin.version
+                ),
+                conflicts: vec![eml::DBGHELP.to_owned()],
+            },
+        )),
+        Err(eml::InstallError::Dinput8) => Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "EML is already installed as {}, which is left alone",
+                eml::DINPUT8
+            ),
+        )),
+        Err(eml::InstallError::Running) => Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING)),
+        Err(eml::InstallError::Download(e)) => {
+            Err(AppError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
+        }
+        Err(eml::InstallError::Other(e)) => Err(e.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write as _};
@@ -521,6 +606,9 @@ mod tests {
             lan_url: Some("http://192.168.1.2:8787".into()),
             game_running: running,
             changes: Default::default(),
+            eml: Default::default(),
+            eml_pin: crate::eml::tests::fake_pin(),
+            download: crate::eml::tests::fake_download,
         });
         Harness {
             _tmp: tmp,
@@ -961,7 +1049,8 @@ mod tests {
             )
             .await;
         let s: Status = serde_json::from_str(&body).unwrap();
-        assert!(s.game_running && !s.eml_installed);
+        assert!(s.game_running);
+        assert_eq!(s.eml, modremote_core::Eml::Missing);
 
         let (status, _, body) = h
             .send(
@@ -984,5 +1073,93 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(h.game.enabled_dir().join("a").is_dir());
+        let (status, _, body) = h
+            .send(PHONE, with(&c, eml_install("/api/eml/install")))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!h.game.root.join("dbghelp.dll").exists());
+    }
+
+    fn eml_install(uri: &str) -> Request<Body> {
+        Request::post(uri).body(Body::empty()).unwrap()
+    }
+
+    async fn eml_status(h: &Harness, cookie: &str) -> Status {
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    cookie,
+                    Request::get("/api/status").body(Body::empty()).unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// An unreadable `dbghelp.dll` leaves the EML line unknown, not the
+    /// whole status failing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_survives_an_unreadable_eml() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use modremote_core::Eml;
+
+        let h = harness(|| false);
+        let dll = h.game.root.join("dbghelp.dll");
+        std::fs::write(&dll, "MZ").unwrap();
+        std::fs::set_permissions(&dll, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&dll).is_ok() {
+            // Running as root, which reads it anyway.
+            return;
+        }
+        let c = h.log_in().await;
+        assert_eq!(eml_status(&h, &c).await.eml, Eml::Unknown);
+    }
+
+    #[tokio::test]
+    async fn installs_eml() {
+        use modremote_core::Eml;
+
+        let h = harness(|| false);
+        let (status, _, _) = h.send(PHONE, eml_install("/api/eml/install")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!h.game.root.join("dbghelp.dll").exists());
+
+        let c = h.log_in().await;
+        let s = eml_status(&h, &c).await;
+        assert_eq!(s.eml, Eml::Missing);
+        assert_eq!(s.eml_version, "9.9.9");
+        assert_eq!(s.windows, cfg!(windows));
+
+        let (status, _, body) = h
+            .send(PHONE, with(&c, eml_install("/api/eml/install")))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
+        assert_eq!(r.backup, None);
+        assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
+
+        std::fs::write(h.game.root.join("dbghelp.dll"), "MZ old").unwrap();
+        assert_eq!(eml_status(&h, &c).await.eml, Eml::Other);
+        let (status, _, body) = h
+            .send(PHONE, with(&c, eml_install("/api/eml/install")))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let e: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(e.conflicts, ["dbghelp.dll"]);
+
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(&c, eml_install("/api/eml/install?replace=true")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
+        assert!(r.backup.is_some());
+        assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
     }
 }

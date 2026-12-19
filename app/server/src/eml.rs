@@ -1,0 +1,549 @@
+//! EML, the mod loader: telling which one is in the game's folder, and
+//! installing the version pinned here.
+//!
+//! EML is a proxy `dbghelp.dll` next to `enshrouded.exe`, which the game
+//! loads instead of Windows' own, and which then loads `<game>/mods/`. The
+//! server downloads exactly one release of it, checked against the hash
+//! below, so that what runs inside the game doesn't depend on whatever is
+//! published later.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use modremote_core::{Eml, EmlInstallResult};
+use sha2::{Digest, Sha256};
+
+use crate::mods::{self, Game};
+
+/// The name the game loads EML by, and the one the server installs.
+pub const DBGHELP: &str = "dbghelp.dll";
+/// The other name EML's docs suggest. The server only recognizes it.
+pub const DINPUT8: &str = "dinput8.dll";
+
+/// The EML release the server installs.
+#[derive(Clone, Debug)]
+pub struct Pin {
+    pub version: &'static str,
+    pub url: &'static str,
+    pub sha256: [u8; 32],
+}
+
+/// EML v0.2.0's `dbghelp.dll`, as published on GitHub on 2026-10-16. To
+/// move to a newer EML, change all three, taking the hash from the
+/// release's assets (`gh api repos/Brabb3l/kfc-parser/releases/latest`).
+pub const PINNED: Pin = Pin {
+    version: "0.2.0",
+    url: "https://github.com/Brabb3l/kfc-parser/releases/download/v0.2.0/dbghelp.dll",
+    sha256: hex32("038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00f8b0db206a2349fa"),
+};
+
+/// The most a download may be. EML's DLL is about 20 MB.
+pub const MAX_DOWNLOAD_BYTES: u64 = 128 << 20;
+
+/// Downloads `url` into the file `dest`, of at most `max` bytes.
+pub type Download = fn(url: &str, dest: &Path, max: u64) -> Result<()>;
+
+/// Tells which EML is in a game's folder. Hashing a 20 MB DLL on every
+/// status poll would be wasteful, so the result is kept until the file's
+/// size or modification time changes.
+#[derive(Debug, Default)]
+pub struct Checker {
+    cache: Mutex<Option<(PathBuf, u64, SystemTime, bool)>>,
+}
+
+impl Checker {
+    /// EML as `dinput8.dll` counts unless `dbghelp.dll` is the pinned EML,
+    /// since that name is for when another tool already uses `dbghelp.dll`.
+    pub fn check(&self, game: &Game, pin: &Pin) -> Result<Eml> {
+        let dbghelp = self.check_dbghelp(game, pin);
+        if !matches!(dbghelp, Ok(Eml::Current)) && game.root.join(DINPUT8).is_file() {
+            return Ok(Eml::Dinput8);
+        }
+        dbghelp
+    }
+
+    /// What `dbghelp.dll` is, leaving `dinput8.dll` out.
+    fn check_dbghelp(&self, game: &Game, pin: &Pin) -> Result<Eml> {
+        let path = game.root.join(DBGHELP);
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((p, len, time, current)) = &*cache
+                    && *p == path
+                    && *len == meta.len()
+                    && *time == modified
+                {
+                    return Ok(if *current { Eml::Current } else { Eml::Other });
+                }
+                let current = sha256_of(&path)? == pin.sha256;
+                *cache = Some((path, meta.len(), modified, current));
+                Ok(if current { Eml::Current } else { Eml::Other })
+            }
+            Ok(_) => Ok(Eml::Other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Eml::Missing),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum InstallError {
+    /// Another `dbghelp.dll` is there, and replacing it wasn't asked for.
+    Conflict,
+    /// EML is there as `dinput8.dll`, which is left alone.
+    Dinput8,
+    /// The game was started while the download ran, so nothing was
+    /// installed.
+    Running,
+    /// The download failed, or isn't the pinned file.
+    Download(anyhow::Error),
+    /// The PC couldn't do its part, e.g. write to the game's folder.
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for InstallError {
+    fn from(e: anyhow::Error) -> Self {
+        InstallError::Other(e)
+    }
+}
+
+/// Installs the pinned EML as `dbghelp.dll`. Another `dbghelp.dll` is
+/// refused unless `replace`, in which case it's moved to `mods-backup/`.
+/// Nothing in the game's folder changes until the download has been
+/// checked. The caller checks that the game isn't running before this;
+/// since the download can take minutes, `running` is asked again just
+/// before the game's folder changes. Like an upload, this uses
+/// [`Game::staging_dir`], so it must not run at the same time as one.
+pub fn install(
+    game: &Game,
+    checker: &Checker,
+    pin: &Pin,
+    download: Download,
+    running: &dyn Fn() -> bool,
+    replace: bool,
+) -> Result<EmlInstallResult, InstallError> {
+    let result = |backup: Option<PathBuf>| EmlInstallResult {
+        version: pin.version.to_owned(),
+        backup: backup.map(|p| p.display().to_string()),
+    };
+    match checker.check(game, pin)? {
+        Eml::Current => return Ok(result(None)),
+        Eml::Dinput8 => return Err(InstallError::Dinput8),
+        Eml::Other if !replace => return Err(InstallError::Conflict),
+        Eml::Other | Eml::Missing => {}
+        // `check` reports what it can't tell as an error instead.
+        Eml::Unknown => return Err(anyhow!("couldn't tell which {DBGHELP} is installed").into()),
+    }
+
+    let staging_root = game.staging_dir();
+    fs::create_dir_all(&staging_root)
+        .with_context(|| format!("creating {}", staging_root.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix("eml-")
+        .tempdir_in(&staging_root)
+        .context("creating a folder to download into")?;
+    let result = install_from(game, pin, download, running, staging.path()).map(result);
+    drop(staging);
+    let _ = fs::remove_dir(&staging_root);
+    result
+}
+
+fn install_from(
+    game: &Game,
+    pin: &Pin,
+    download: Download,
+    running: &dyn Fn() -> bool,
+    staging: &Path,
+) -> Result<Option<PathBuf>, InstallError> {
+    let new = staging.join(DBGHELP);
+    download(pin.url, &new, MAX_DOWNLOAD_BYTES).map_err(InstallError::Download)?;
+    let hash = sha256_of(&new)?;
+    if hash != pin.sha256 {
+        return Err(InstallError::Download(anyhow!(
+            "the download from {} isn't EML v{}: its SHA-256 is {}, not {}",
+            pin.url,
+            pin.version,
+            hex(&hash),
+            hex(&pin.sha256)
+        )));
+    }
+    if running() {
+        return Err(InstallError::Running);
+    }
+
+    let path = game.root.join(DBGHELP);
+    let backup = if path.exists() {
+        Some(back_up(game, &path)?)
+    } else {
+        None
+    };
+    if let Err(e) = mods::rename(&new, &path) {
+        let mut msg = format!("moving the new {DBGHELP} into {}: {e}", game.root.display());
+        if let Some(b) = &backup
+            && mods::rename(b, &path).is_err()
+        {
+            msg.push_str(&format!(
+                ". The old one is still in {}; move it back by hand",
+                b.display()
+            ));
+        }
+        return Err(anyhow!(msg).into());
+    }
+    Ok(backup)
+}
+
+/// Moves the old `dbghelp.dll` into `mods-backup/` and returns where it
+/// went.
+fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
+    let backups = game.backup_dir();
+    fs::create_dir_all(&backups).with_context(|| format!("creating {}", backups.display()))?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut to = backups.join(format!("dbghelp-{secs}.dll"));
+    let mut n = 1;
+    while to.exists() {
+        to = backups.join(format!("dbghelp-{secs}-{n}.dll"));
+        n += 1;
+    }
+    mods::rename(path, &to)
+        .with_context(|| format!("moving the old {DBGHELP} to {}", to.display()))?;
+    Ok(to)
+}
+
+/// Downloads with the system's curl, which Windows 10 and 11 and Linux
+/// distributions come with, so that the server needs no TLS library of its
+/// own. The pinned hash, not curl's certificate checks, is what makes the
+/// file safe to use. That's also why, on Windows, a certificate revocation
+/// check that can't be done (e.g. the network blocks the revocation lists)
+/// doesn't fail the download.
+pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
+    match run_curl(url, dest, max, true)? {
+        // curl before 7.70 doesn't know the option, and fails before it
+        // downloads anything.
+        Err(stderr)
+            if cfg!(windows) && stderr.contains(REVOKE) && stderr.contains("is unknown") =>
+        {
+            run_curl(url, dest, max, false)?
+        }
+        r => r,
+    }
+    .map_err(|stderr| anyhow!("downloading {url} failed: {stderr}"))
+}
+
+const REVOKE: &str = "--ssl-revoke-best-effort";
+
+/// Runs curl, returning what it said if it failed. `revoke` asks for
+/// [`REVOKE`] on Windows.
+fn run_curl(url: &str, dest: &Path, max: u64, revoke: bool) -> Result<Result<(), String>> {
+    let mut cmd = Command::new(curl_program());
+    cmd.args(["--fail", "--silent", "--show-error", "--location"])
+        .args(["--proto", "=https", "--proto-redir", "=https"])
+        .args(["--connect-timeout", "30", "--max-time", "600"])
+        .arg("--max-filesize")
+        .arg(max.to_string())
+        .arg("--output")
+        .arg(dest)
+        .arg(url)
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        // Only Schannel builds of curl, like Windows' own, use this; others
+        // ignore it.
+        if revoke {
+            cmd.arg(REVOKE);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = revoke;
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(
+            "curl wasn't found on the PC, and it's needed to download EML. Windows 10 and 11 come with it; on Linux, install your distribution's curl package"
+        ),
+        Err(e) => return Err(e).context("running curl"),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Ok(Err(match stderr.trim() {
+            "" => out.status.to_string(),
+            s => s.to_owned(),
+        }));
+    }
+    Ok(Ok(()))
+}
+
+/// Windows' own curl, rather than whatever `curl.exe` is found first, which
+/// on Windows includes the server's own folder.
+fn curl_program() -> PathBuf {
+    if cfg!(windows)
+        && let Some(root) = std::env::var_os("SystemRoot")
+    {
+        let system = Path::new(&root).join("System32").join("curl.exe");
+        if system.is_file() {
+            return system;
+        }
+    }
+    PathBuf::from("curl")
+}
+
+fn sha256_of(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Parses 64 hex digits, at compile time for [`PINNED`].
+const fn hex32(s: &str) -> [u8; 32] {
+    const fn digit(c: u8) -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => panic!("not a lowercase hex digit"),
+        }
+    }
+    let s = s.as_bytes();
+    assert!(s.len() == 64, "a SHA-256 has 64 hex digits");
+    let mut out = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = digit(s[2 * i]) << 4 | digit(s[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub const FAKE_DLL: &[u8] = b"MZ fake EML";
+
+    /// A pin for [`FAKE_DLL`], which [`fake_download`] serves.
+    pub fn fake_pin() -> Pin {
+        Pin {
+            version: "9.9.9",
+            url: "https://example.invalid/dbghelp.dll",
+            sha256: Sha256::digest(FAKE_DLL).into(),
+        }
+    }
+
+    pub fn fake_download(_url: &str, dest: &Path, _max: u64) -> Result<()> {
+        fs::write(dest, FAKE_DLL)?;
+        Ok(())
+    }
+
+    fn tampered_download(_url: &str, dest: &Path, _max: u64) -> Result<()> {
+        fs::write(dest, b"MZ something else")?;
+        Ok(())
+    }
+
+    fn failed_download(_url: &str, _dest: &Path, _max: u64) -> Result<()> {
+        bail!("no network")
+    }
+
+    fn game() -> (tempfile::TempDir, Game) {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = Game::new(tmp.path());
+        (tmp, game)
+    }
+
+    fn backups(game: &Game) -> Vec<PathBuf> {
+        match fs::read_dir(game.backup_dir()) {
+            Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_pinned_hash_parses() {
+        assert_eq!(
+            hex(&PINNED.sha256),
+            "038b7a1787026007a68c82a6adeb8e79c2e644f936d4cd00f8b0db206a2349fa"
+        );
+        assert!(PINNED.url.contains(&format!("/v{}/", PINNED.version)));
+    }
+
+    #[test]
+    fn tells_which_eml_is_there() {
+        let (_tmp, game) = game();
+        let pin = fake_pin();
+        let checker = Checker::default();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Missing);
+        fs::write(game.root.join(DINPUT8), "MZ").unwrap();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Dinput8);
+        // EML as dinput8.dll next to another tool's dbghelp.dll.
+        fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Dinput8);
+        fs::remove_file(game.root.join(DINPUT8)).unwrap();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Other);
+        // A different size, so the cache sees the change whatever the
+        // filesystem's timestamp resolution.
+        fs::write(game.root.join(DBGHELP), FAKE_DLL).unwrap();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
+        // The pinned dbghelp.dll is what loads, whatever else is there.
+        fs::write(game.root.join(DINPUT8), "MZ").unwrap();
+        assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
+    }
+
+    #[test]
+    fn installs_when_missing() {
+        let (_tmp, game) = game();
+        let checker = Checker::default();
+        let r = install(&game, &checker, &fake_pin(), fake_download, &stopped, false).unwrap();
+        assert_eq!(r.version, "9.9.9");
+        assert_eq!(r.backup, None);
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), FAKE_DLL);
+        assert_eq!(checker.check(&game, &fake_pin()).unwrap(), Eml::Current);
+        assert!(!game.staging_dir().exists());
+        // Again, it's already there.
+        let r = install(
+            &game,
+            &checker,
+            &fake_pin(),
+            failed_download,
+            &stopped,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.backup, None);
+    }
+
+    #[test]
+    fn refuses_a_download_that_isnt_the_pinned_file() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
+        let checker = Checker::default();
+        let e = install(
+            &game,
+            &checker,
+            &fake_pin(),
+            tampered_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
+        let InstallError::Download(e) = e else {
+            panic!("{e:?}")
+        };
+        assert!(format!("{e:#}").contains("isn't EML v9.9.9"), "{e:#}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
+        assert!(backups(&game).is_empty());
+        assert!(!game.staging_dir().exists());
+
+        let e = install(
+            &game,
+            &checker,
+            &fake_pin(),
+            failed_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(e, InstallError::Download(_)), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
+    }
+
+    fn stopped() -> bool {
+        false
+    }
+
+    #[test]
+    fn installs_nothing_if_the_game_starts_during_the_download() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
+        let checker = Checker::default();
+        let e = install(&game, &checker, &fake_pin(), fake_download, &|| true, true).unwrap_err();
+        assert!(matches!(e, InstallError::Running), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
+        assert!(backups(&game).is_empty());
+        assert!(!game.staging_dir().exists());
+    }
+
+    #[test]
+    fn replaces_another_dbghelp_only_when_asked() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
+        let checker = Checker::default();
+        let e = install(&game, &checker, &fake_pin(), fake_download, &stopped, false).unwrap_err();
+        assert!(matches!(e, InstallError::Conflict), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
+
+        let r = install(&game, &checker, &fake_pin(), fake_download, &stopped, true).unwrap();
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), FAKE_DLL);
+        let backups = backups(&game);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(r.backup, Some(backups[0].display().to_string()));
+        assert_eq!(fs::read(&backups[0]).unwrap(), b"MZ old");
+        assert!(backups[0].extension().is_some_and(|e| e == "dll"));
+    }
+
+    /// Downloads the real pinned EML with curl, to check a new pin. Remote
+    /// test runners have no network, so run it here: `bazel build
+    /// //app/server:server_test --remote_download_toplevel &&
+    /// bazel-bin/app/server/server_test --ignored installs_the_pinned_eml`.
+    #[test]
+    #[ignore = "downloads 20 MB from GitHub"]
+    fn installs_the_pinned_eml() {
+        let (_tmp, game) = game();
+        let checker = Checker::default();
+        install(&game, &checker, &PINNED, curl, &stopped, false).unwrap();
+        assert_eq!(checker.check(&game, &PINNED).unwrap(), Eml::Current);
+    }
+
+    #[test]
+    fn leaves_dinput8_alone() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join(DINPUT8), "MZ").unwrap();
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            fake_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(e, InstallError::Dinput8), "{e:?}");
+        assert!(!game.root.join(DBGHELP).exists());
+
+        // So is another tool's dbghelp.dll next to it.
+        fs::write(game.root.join(DBGHELP), "MZ other").unwrap();
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            fake_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(e, InstallError::Dinput8), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ other");
+    }
+}

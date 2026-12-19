@@ -12,10 +12,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use modremote_core::ModInfo;
 use serde::Deserialize;
 
-/// EML's proxy DLL, or the alternative name its docs suggest when a game
-/// update or another tool already uses the first.
-const EML_DLLS: &[&str] = &["dbghelp.dll", "dinput8.dll"];
-
 /// The fields of a `mod.json` that the page shows. EML requires more, but
 /// they don't matter here.
 #[derive(Debug, Deserialize)]
@@ -65,10 +61,6 @@ impl Game {
     /// filesystem as the mods, but not in a folder EML reads.
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join(".modremote-staging")
-    }
-
-    pub fn eml_installed(&self) -> bool {
-        EML_DLLS.iter().any(|dll| self.root.join(dll).is_file())
     }
 
     /// Every mod, enabled ones first, each group sorted by name.
@@ -292,7 +284,6 @@ pub(crate) mod tests {
     fn lists_nothing_without_mod_folders() {
         let (_tmp, game) = game();
         assert!(game.list().unwrap().is_empty());
-        assert!(!game.eml_installed());
     }
 
     #[test]
@@ -383,12 +374,5 @@ pub(crate) mod tests {
             assert!(game.set_enabled(bad, false).is_err(), "{bad:?}");
         }
         assert!(tmp.path().join("outside").is_dir());
-    }
-
-    #[test]
-    fn finds_eml() {
-        let (_tmp, game) = game();
-        fs::write(game.root.join("dbghelp.dll"), "").unwrap();
-        assert!(game.eml_installed());
     }
 }

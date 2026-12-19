@@ -2,6 +2,7 @@
 //! phone. For now the game is Enshrouded, with mods for its EML loader.
 
 pub mod auth;
+pub mod eml;
 pub mod game;
 pub mod gamedir;
 pub mod install;
@@ -74,6 +75,9 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         lan_url: lan_url.clone(),
         game_running: game::running,
         changes: Default::default(),
+        eml: Default::default(),
+        eml_pin: eml::PINNED,
+        download: eml::curl,
     });
 
     let listener = tokio::net::TcpListener::bind(opts.listen)

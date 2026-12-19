@@ -21,7 +21,24 @@ Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
   there once you don't need them.
 - **While Enshrouded is running**, changes are refused, because the game only
   reads mods when it starts.
-- **Shroudtopia mods** are not supported, and neither is installing EML itself.
+- **Shroudtopia mods** are not supported.
+
+### Installing EML
+
+EML is a `dbghelp.dll` next to `enshrouded.exe`, which the game loads and
+which then loads the mods. If it's missing, the page offers to install it:
+the PC downloads EML v0.2.0's `dbghelp.dll` from
+[its GitHub release](https://github.com/Brabb3l/kfc-parser/releases/tag/v0.2.0)
+with `curl`, which Windows 10 and 11 come with (on Linux, install your
+distribution's `curl`). The download must match the SHA-256 pinned in
+Mod Remote, so a newer EML comes with a newer Mod Remote.
+
+- If the game's folder has a different `dbghelp.dll`, e.g. another EML version
+  or another tool's DLL, the page offers to replace it. The old file goes to
+  `<game>/mods-backup/dbghelp-<time>.dll`.
+- If EML is installed as `dinput8.dll`, which EML's docs suggest when
+  `dbghelp.dll` gives trouble or another tool uses it, it's left alone, and so
+  is any `dbghelp.dll` next to it.
 
 ## Security
 
@@ -123,7 +140,8 @@ systemctl --user enable --now modremote
    `ip -4 addr` shows your network's range.
 3. The game is found in Steam's libraries, including Flatpak Steam. If it
    isn't, add `--game-dir <folder>` to `ExecStart`.
-4. Under Proton, EML needs this Steam launch option for Enshrouded:
+4. Under Proton, EML needs this Steam launch option for Enshrouded (the page
+   shows it too):
 
    ```
    WINEDLLOVERRIDES="dbghelp=native,builtin" %command%

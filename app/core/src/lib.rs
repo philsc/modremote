@@ -61,11 +61,46 @@ pub struct Session {
 pub struct Status {
     /// The game's folder, if it was found.
     pub game_dir: Option<String>,
-    /// Whether EML's proxy DLL is in the game's folder.
-    pub eml_installed: bool,
+    /// Which EML, if any, is in the game's folder.
+    pub eml: Eml,
+    /// The EML version the server installs, e.g. `0.2.0`.
+    pub eml_version: String,
     /// Whether the game is running. It reads mods only when it starts, so
     /// the server refuses changes meanwhile.
     pub game_running: bool,
+    /// Whether the server runs on Windows. Elsewhere the game runs under
+    /// Proton, where EML needs a Steam launch option.
+    pub windows: bool,
+}
+
+/// EML, the mod loader, in the game's folder: a proxy DLL that the game
+/// loads instead of Windows' own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Eml {
+    /// Neither `dbghelp.dll` nor `dinput8.dll` is there.
+    Missing,
+    /// `dbghelp.dll` is the EML version the server installs.
+    Current,
+    /// `dbghelp.dll` is some other file, e.g. another EML version or
+    /// another tool's DLL.
+    Other,
+    /// `dinput8.dll` is there, the name EML's docs suggest if `dbghelp.dll`
+    /// gives trouble or another tool uses it, and `dbghelp.dll` isn't the
+    /// pinned EML. The server leaves both alone.
+    Dinput8,
+    /// The server couldn't tell, e.g. because `dbghelp.dll` couldn't be
+    /// read. Its log says why.
+    Unknown,
+}
+
+/// What installing EML did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmlInstallResult {
+    /// The version installed.
+    pub version: String,
+    /// Where the `dbghelp.dll` it replaced was moved, if there was one.
+    pub backup: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +123,8 @@ pub struct InstallResult {
 pub struct ApiError {
     pub error: String,
     /// For an upload refused because these mods are already installed:
-    /// sending it again with `?replace=true` replaces them.
+    /// sending it again with `?replace=true` replaces them. For an EML
+    /// install refused because another `dbghelp.dll` is there, that file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
 }
