@@ -98,6 +98,9 @@ pub enum InstallError {
     Conflict,
     /// EML is there as `dinput8.dll`, which is left alone.
     Dinput8,
+    /// The game was started while the download ran, so nothing was
+    /// installed.
+    Running,
     /// The download failed, or isn't the pinned file.
     Download(anyhow::Error),
     /// The PC couldn't do its part, e.g. write to the game's folder.
@@ -113,13 +116,16 @@ impl From<anyhow::Error> for InstallError {
 /// Installs the pinned EML as `dbghelp.dll`. Another `dbghelp.dll` is
 /// refused unless `replace`, in which case it's moved to `mods-backup/`.
 /// Nothing in the game's folder changes until the download has been
-/// checked. Like an upload, this uses [`Game::staging_dir`], so it must not
-/// run at the same time as one.
+/// checked. The caller checks that the game isn't running before this;
+/// since the download can take minutes, `running` is asked again just
+/// before the game's folder changes. Like an upload, this uses
+/// [`Game::staging_dir`], so it must not run at the same time as one.
 pub fn install(
     game: &Game,
     checker: &Checker,
     pin: &Pin,
     download: Download,
+    running: &dyn Fn() -> bool,
     replace: bool,
 ) -> Result<EmlInstallResult, InstallError> {
     let result = |backup: Option<PathBuf>| EmlInstallResult {
@@ -142,7 +148,7 @@ pub fn install(
         .prefix("eml-")
         .tempdir_in(&staging_root)
         .context("creating a folder to download into")?;
-    let result = install_from(game, pin, download, staging.path()).map(result);
+    let result = install_from(game, pin, download, running, staging.path()).map(result);
     drop(staging);
     let _ = fs::remove_dir(&staging_root);
     result
@@ -152,6 +158,7 @@ fn install_from(
     game: &Game,
     pin: &Pin,
     download: Download,
+    running: &dyn Fn() -> bool,
     staging: &Path,
 ) -> Result<Option<PathBuf>, InstallError> {
     let new = staging.join(DBGHELP);
@@ -165,6 +172,9 @@ fn install_from(
             hex(&hash),
             hex(&pin.sha256)
         )));
+    }
+    if running() {
+        return Err(InstallError::Running);
     }
 
     let path = game.root.join(DBGHELP);
@@ -215,6 +225,24 @@ fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
 /// check that can't be done (e.g. the network blocks the revocation lists)
 /// doesn't fail the download.
 pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
+    match run_curl(url, dest, max, true)? {
+        // curl before 7.70 doesn't know the option, and fails before it
+        // downloads anything.
+        Err(stderr)
+            if cfg!(windows) && stderr.contains(REVOKE) && stderr.contains("is unknown") =>
+        {
+            run_curl(url, dest, max, false)?
+        }
+        r => r,
+    }
+    .map_err(|stderr| anyhow!("downloading {url} failed: {stderr}"))
+}
+
+const REVOKE: &str = "--ssl-revoke-best-effort";
+
+/// Runs curl, returning what it said if it failed. `revoke` asks for
+/// [`REVOKE`] on Windows.
+fn run_curl(url: &str, dest: &Path, max: u64, revoke: bool) -> Result<Result<(), String>> {
     let mut cmd = Command::new(curl_program());
     cmd.args(["--fail", "--silent", "--show-error", "--location"])
         .args(["--proto", "=https", "--proto-redir", "=https"])
@@ -232,8 +260,12 @@ pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
         cmd.creation_flags(CREATE_NO_WINDOW);
         // Only Schannel builds of curl, like Windows' own, use this; others
         // ignore it.
-        cmd.arg("--ssl-revoke-best-effort");
+        if revoke {
+            cmd.arg(REVOKE);
+        }
     }
+    #[cfg(not(windows))]
+    let _ = revoke;
     let out = match cmd.output() {
         Ok(out) => out,
         Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(
@@ -243,15 +275,12 @@ pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "downloading {url} failed: {}",
-            match stderr.trim() {
-                "" => out.status.to_string(),
-                s => s.to_owned(),
-            }
-        );
+        return Ok(Err(match stderr.trim() {
+            "" => out.status.to_string(),
+            s => s.to_owned(),
+        }));
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Windows' own curl, rather than whatever `curl.exe` is found first, which
@@ -386,14 +415,22 @@ pub(crate) mod tests {
     fn installs_when_missing() {
         let (_tmp, game) = game();
         let checker = Checker::default();
-        let r = install(&game, &checker, &fake_pin(), fake_download, false).unwrap();
+        let r = install(&game, &checker, &fake_pin(), fake_download, &stopped, false).unwrap();
         assert_eq!(r.version, "9.9.9");
         assert_eq!(r.backup, None);
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), FAKE_DLL);
         assert_eq!(checker.check(&game, &fake_pin()).unwrap(), Eml::Current);
         assert!(!game.staging_dir().exists());
         // Again, it's already there.
-        let r = install(&game, &checker, &fake_pin(), failed_download, false).unwrap();
+        let r = install(
+            &game,
+            &checker,
+            &fake_pin(),
+            failed_download,
+            &stopped,
+            false,
+        )
+        .unwrap();
         assert_eq!(r.backup, None);
     }
 
@@ -402,7 +439,15 @@ pub(crate) mod tests {
         let (_tmp, game) = game();
         fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
         let checker = Checker::default();
-        let e = install(&game, &checker, &fake_pin(), tampered_download, true).unwrap_err();
+        let e = install(
+            &game,
+            &checker,
+            &fake_pin(),
+            tampered_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
         let InstallError::Download(e) = e else {
             panic!("{e:?}")
         };
@@ -411,9 +456,33 @@ pub(crate) mod tests {
         assert!(backups(&game).is_empty());
         assert!(!game.staging_dir().exists());
 
-        let e = install(&game, &checker, &fake_pin(), failed_download, true).unwrap_err();
+        let e = install(
+            &game,
+            &checker,
+            &fake_pin(),
+            failed_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
         assert!(matches!(e, InstallError::Download(_)), "{e:?}");
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
+    }
+
+    fn stopped() -> bool {
+        false
+    }
+
+    #[test]
+    fn installs_nothing_if_the_game_starts_during_the_download() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
+        let checker = Checker::default();
+        let e = install(&game, &checker, &fake_pin(), fake_download, &|| true, true).unwrap_err();
+        assert!(matches!(e, InstallError::Running), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
+        assert!(backups(&game).is_empty());
+        assert!(!game.staging_dir().exists());
     }
 
     #[test]
@@ -421,11 +490,11 @@ pub(crate) mod tests {
         let (_tmp, game) = game();
         fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
         let checker = Checker::default();
-        let e = install(&game, &checker, &fake_pin(), fake_download, false).unwrap_err();
+        let e = install(&game, &checker, &fake_pin(), fake_download, &stopped, false).unwrap_err();
         assert!(matches!(e, InstallError::Conflict), "{e:?}");
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
 
-        let r = install(&game, &checker, &fake_pin(), fake_download, true).unwrap();
+        let r = install(&game, &checker, &fake_pin(), fake_download, &stopped, true).unwrap();
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), FAKE_DLL);
         let backups = backups(&game);
         assert_eq!(backups.len(), 1);
@@ -443,7 +512,7 @@ pub(crate) mod tests {
     fn installs_the_pinned_eml() {
         let (_tmp, game) = game();
         let checker = Checker::default();
-        install(&game, &checker, &PINNED, curl, false).unwrap();
+        install(&game, &checker, &PINNED, curl, &stopped, false).unwrap();
         assert_eq!(checker.check(&game, &PINNED).unwrap(), Eml::Current);
     }
 
@@ -451,13 +520,29 @@ pub(crate) mod tests {
     fn leaves_dinput8_alone() {
         let (_tmp, game) = game();
         fs::write(game.root.join(DINPUT8), "MZ").unwrap();
-        let e = install(&game, &Checker::default(), &fake_pin(), fake_download, true).unwrap_err();
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            fake_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
         assert!(matches!(e, InstallError::Dinput8), "{e:?}");
         assert!(!game.root.join(DBGHELP).exists());
 
         // So is another tool's dbghelp.dll next to it.
         fs::write(game.root.join(DBGHELP), "MZ other").unwrap();
-        let e = install(&game, &Checker::default(), &fake_pin(), fake_download, true).unwrap_err();
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            fake_download,
+            &stopped,
+            true,
+        )
+        .unwrap_err();
         assert!(matches!(e, InstallError::Dinput8), "{e:?}");
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ other");
     }

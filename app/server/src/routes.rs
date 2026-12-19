@@ -212,13 +212,13 @@ async fn require_stopped(state: &AppState) -> ApiResult<&Game> {
         .await
         .map_err(|e| anyhow::Error::from(e).context("checking whether Enshrouded is running"))?;
     if running {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            "Enshrouded is running. It only reads mods when it starts, so quit it first.",
-        ));
+        return Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING));
     }
     Ok(game)
 }
+
+const MODS_RUNNING: &str =
+    "Enshrouded is running. It only reads mods when it starts, so quit it first.";
 
 fn with_cookie(token: &str) -> [(header::HeaderName, HeaderValue); 1] {
     let cookie = format!("{COOKIE}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict");
@@ -535,6 +535,9 @@ async fn install_eml(
                 &state.eml,
                 &state.eml_pin,
                 state.download,
+                // The download can take minutes, so the game is checked
+                // again before its folder changes.
+                &state.game_running,
                 query.replace,
             )
         })
@@ -561,6 +564,7 @@ async fn install_eml(
                 eml::DINPUT8
             ),
         )),
+        Err(eml::InstallError::Running) => Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING)),
         Err(eml::InstallError::Download(e)) => {
             Err(AppError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
         }
