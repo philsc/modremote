@@ -280,9 +280,13 @@ pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
         read_json::<EmlInstallResult>,
     )
     .await?;
+    if !r.installed {
+        return Ok(Some(format!("EML v{} is already installed.", r.version)));
+    }
     let mut note = format!("Installed EML v{}.", r.version);
-    if let Some(saves) = r.saves_backup {
-        note.push_str(&format!(" The save games were backed up to {saves} first."));
+    match r.saves_backup {
+        Some(saves) => note.push_str(&format!(" The save games were backed up to {saves} first.")),
+        None => note.push_str(" No save games were found, so none were backed up."),
     }
     if let Some(backup) = r.backup {
         note.push_str(&format!(" The old dbghelp.dll was moved to {backup}."));

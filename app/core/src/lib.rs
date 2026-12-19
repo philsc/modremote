@@ -104,6 +104,10 @@ pub struct EmlInstallResult {
     /// Where the save games were backed up first, if any were found.
     #[serde(default)]
     pub saves_backup: Option<String>,
+    /// Whether EML was installed now, rather than already there, in which
+    /// case nothing was backed up.
+    #[serde(default)]
+    pub installed: bool,
 }
 
 /// What backing up the save games did.

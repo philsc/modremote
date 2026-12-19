@@ -159,9 +159,15 @@ pub fn install(
         version: pin.version.to_owned(),
         backup: backup.map(|p| p.display().to_string()),
         saves_backup: saves_backup.map(|p| p.display().to_string()),
+        installed: true,
     };
     match checker.check(game, pin)? {
-        Eml::Current => return Ok(result((None, None))),
+        Eml::Current => {
+            return Ok(EmlInstallResult {
+                installed: false,
+                ..result((None, None))
+            });
+        }
         Eml::Dinput8 => return Err(InstallError::Dinput8),
         Eml::Other if !replace => return Err(InstallError::Conflict),
         Eml::Other | Eml::Missing => {}
@@ -472,10 +478,11 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(r.saves_backup.as_deref(), Some("/backups/saves-1"));
+        assert!(r.installed);
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), FAKE_DLL);
 
         // Already installed, so there's nothing to back up for.
-        install(
+        let r = install(
             &game,
             &checker,
             &fake_pin(),
@@ -486,6 +493,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(calls.get(), 1);
+        assert!(!r.installed);
     }
 
     #[test]

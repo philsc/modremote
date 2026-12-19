@@ -90,9 +90,15 @@ impl Locations {
             }
         }
         // Under Proton, the prefix is in the library the game is in, which
-        // is two folders up from `steamapps/common/Enshrouded`.
+        // is two folders up from `steamapps/common/Enshrouded`. A relative
+        // or symlinked `game_root` is resolved first, so that walking up
+        // reaches it.
         #[cfg(not(windows))]
-        if let Some(steamapps) = game_root.parent().and_then(Path::parent) {
+        if let Some(steamapps) = fs::canonicalize(game_root)
+            .unwrap_or_else(|_| game_root.to_owned())
+            .parent()
+            .and_then(Path::parent)
+        {
             saved_games.push(
                 steamapps
                     .join("compatdata")
@@ -317,6 +323,26 @@ pub(crate) mod tests {
             l.saved_games,
             [PathBuf::from(
                 "/lib/steamapps/compatdata/1203620/pfx/drive_c/users/steamuser/Saved Games/Enshrouded"
+            )]
+        );
+    }
+
+    /// A game folder given through a link (or a relative path) is resolved
+    /// before walking up to its library.
+    #[cfg(not(windows))]
+    #[test]
+    fn resolves_the_game_folder_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let game = root.join("lib/steamapps/common/Enshrouded");
+        fs::create_dir_all(&game).unwrap();
+        let link = root.join("game");
+        std::os::unix::fs::symlink(&game, &link).unwrap();
+        let l = Locations::for_game(&link);
+        assert_eq!(
+            l.saved_games,
+            [root.join(
+                "lib/steamapps/compatdata/1203620/pfx/drive_c/users/steamuser/Saved Games/Enshrouded"
             )]
         );
     }

@@ -212,16 +212,21 @@ fn require_game(state: &AppState) -> ApiResult<&Game> {
 /// them in.
 async fn require_stopped(state: &AppState) -> ApiResult<&Game> {
     let game = require_game(state)?;
+    refuse_while_running(state, MODS_RUNNING).await?;
+    Ok(game)
+}
+
+/// Refuses with `message` while the game runs. If the check itself fails,
+/// that's refused too: the game might be running.
+async fn refuse_while_running(state: &AppState, message: &'static str) -> ApiResult<()> {
     let check = state.game_running;
-    // If the check itself fails, nothing is changed: the game might be
-    // loading the mods.
     let running = tokio::task::spawn_blocking(check)
         .await
         .map_err(|e| anyhow::Error::from(e).context("checking whether Enshrouded is running"))?;
     if running {
-        return Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING));
+        return Err(AppError::new(StatusCode::CONFLICT, message));
     }
-    Ok(game)
+    Ok(())
 }
 
 const MODS_RUNNING: &str =
@@ -582,14 +587,19 @@ async fn install_eml(
 }
 
 /// Copies the save games into a new folder in `save-backups/`. Refused
-/// while the game runs, which could be writing them.
+/// while the game runs, which could be writing them. It needs no game
+/// folder: on Windows, the saves can be found without one.
 async fn back_up_saves(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<SavesBackupResult>> {
     require_login(&state, &headers)?;
     let changes = state.changes.clone().lock_owned().await;
-    require_stopped(&state).await?;
+    refuse_while_running(
+        &state,
+        "Enshrouded is running and may be writing its saves, so quit it first.",
+    )
+    .await?;
     let backup = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
@@ -1225,5 +1235,13 @@ mod tests {
         let c = running.log_in().await;
         let (status, _, body) = running.send(PHONE, with(&c, backup())).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("writing its saves"), "{body}");
+
+        // The saves can be found without the game's folder.
+        let mut no_game = harness(|| false);
+        Arc::get_mut(&mut no_game.state).unwrap().game = None;
+        let c = no_game.log_in().await;
+        let (status, _, body) = no_game.send(PHONE, with(&c, backup())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }
