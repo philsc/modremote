@@ -87,6 +87,9 @@ pub enum Eml {
     /// Only `dinput8.dll` is there, the name EML's docs suggest if
     /// `dbghelp.dll` gives trouble. The server leaves it alone.
     Dinput8,
+    /// The server couldn't tell, e.g. because `dbghelp.dll` couldn't be
+    /// read. Its log says why.
+    Unknown,
 }
 
 /// What installing EML did.

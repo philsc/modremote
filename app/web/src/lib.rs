@@ -603,6 +603,12 @@ fn StatusBar(
             </li>
         }
         .into_any(),
+        Eml::Unknown => view! {
+            <li class="bad">
+                "Couldn't tell whether EML, the mod loader, is installed: the game's dbghelp.dll couldn't be read. The PC's server.log says why."
+            </li>
+        }
+        .into_any(),
     });
     // Under Proton, Wine loads its own DLL of that name unless told not to.
     let proton = (status.game_dir.is_some() && !status.windows).then(|| {

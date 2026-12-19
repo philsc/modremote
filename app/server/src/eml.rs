@@ -126,6 +126,8 @@ pub fn install(
         Eml::Dinput8 => return Err(InstallError::Dinput8),
         Eml::Other if !replace => return Err(InstallError::Conflict),
         Eml::Other | Eml::Missing => {}
+        // `check` reports what it can't tell as an error instead.
+        Eml::Unknown => return Err(anyhow!("couldn't tell which {DBGHELP} is installed").into()),
     }
 
     let staging_root = game.staging_dir();
@@ -204,7 +206,9 @@ fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
 /// Downloads with the system's curl, which Windows 10 and 11 and Linux
 /// distributions come with, so that the server needs no TLS library of its
 /// own. The pinned hash, not curl's certificate checks, is what makes the
-/// file safe to use.
+/// file safe to use. That's also why, on Windows, a certificate revocation
+/// check that can't be done (e.g. the network blocks the revocation lists)
+/// doesn't fail the download.
 pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
     let mut cmd = Command::new(curl_program());
     cmd.args(["--fail", "--silent", "--show-error", "--location"])
@@ -221,6 +225,9 @@ pub fn curl(url: &str, dest: &Path, max: u64) -> Result<()> {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Only Schannel builds of curl, like Windows' own, use this; others
+        // ignore it.
+        cmd.arg("--ssl-revoke-best-effort");
     }
     let out = match cmd.output() {
         Ok(out) => out,

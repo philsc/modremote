@@ -342,7 +342,8 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl 
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Json<Status>> {
     require_login(&state, &headers)?;
     let check = state.game_running;
-    // Telling which EML is there may mean hashing it.
+    // Telling which EML is there may mean hashing it. If that fails, the
+    // rest of the status is still worth showing.
     let eml = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || match &state.game {
@@ -350,7 +351,12 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
             None => Ok(modremote_core::Eml::Missing),
         })
         .await
-        .map_err(anyhow::Error::from)??
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+        .unwrap_or_else(|e| {
+            crate::log::info(format!("couldn't tell which EML is installed: {e:#}"));
+            modremote_core::Eml::Unknown
+        })
     };
     Ok(Json(Status {
         game_dir: state.game.as_ref().map(|g| g.root.display().to_string()),
@@ -1086,6 +1092,27 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         serde_json::from_str(&body).unwrap()
+    }
+
+    /// An unreadable `dbghelp.dll` leaves the EML line unknown, not the
+    /// whole status failing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_survives_an_unreadable_eml() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use modremote_core::Eml;
+
+        let h = harness(|| false);
+        let dll = h.game.root.join("dbghelp.dll");
+        std::fs::write(&dll, "MZ").unwrap();
+        std::fs::set_permissions(&dll, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&dll).is_ok() {
+            // Running as root, which reads it anyway.
+            return;
+        }
+        let c = h.log_in().await;
+        assert_eq!(eml_status(&h, &c).await.eml, Eml::Unknown);
     }
 
     #[tokio::test]
