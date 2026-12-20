@@ -163,7 +163,7 @@ fn origin_matches(headers: &HeaderMap, host: &Authority, proxied_as: Option<&str
     let Some(authority) = origin.authority() else {
         return false;
     };
-    if proxied_as.is_some_and(|p| host.host().eq_ignore_ascii_case(p)) {
+    if is_proxied_name(host.host(), proxied_as) {
         return origin.scheme_str() == Some("https")
             && authority.as_str().eq_ignore_ascii_case(host.as_str());
     }
@@ -173,7 +173,14 @@ fn origin_matches(headers: &HeaderMap, host: &Authority, proxied_as: Option<&str
 /// `localhost`, an IP address, or the `--proxied-as` name. Like the others,
 /// with any port: it is the name a rebinding page can't take.
 fn host_allowed(host: &str, proxied_as: Option<&str>) -> bool {
-    is_local_name(host) || proxied_as.is_some_and(|p| host.eq_ignore_ascii_case(p))
+    is_local_name(host) || is_proxied_name(host, proxied_as)
+}
+
+/// Whether `host` is the `--proxied-as` name, in any case and also written
+/// fully qualified, with a trailing dot.
+fn is_proxied_name(host: &str, proxied_as: Option<&str>) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    proxied_as.is_some_and(|p| host.eq_ignore_ascii_case(p))
 }
 
 /// `localhost` or an IP address: what the PC's own browser opens.
@@ -185,8 +192,10 @@ fn is_local_name(host: &str) -> bool {
 /// Checks a `--proxied-as` value: a bare host name, which is compared with
 /// the host of each request's `Host`. A scheme, port or path would never
 /// match, and `localhost` or an address would make the PC's own browser
-/// count as coming through the proxy, so it could never set the PIN.
+/// count as coming through the proxy, so it could never set the PIN. A
+/// trailing dot is dropped, as requests are matched with or without one.
 pub fn parse_proxied_as(name: &str) -> Result<String, String> {
+    let name = name.strip_suffix('.').unwrap_or(name);
     let authority = name
         .parse::<Authority>()
         .ok()
@@ -353,7 +362,7 @@ fn for_proxied_name(headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>) ->
     let Some(proxied_as) = proxied_as else {
         return false;
     };
-    request_host(headers, uri).is_some_and(|h| h.host().eq_ignore_ascii_case(proxied_as))
+    request_host(headers, uri).is_some_and(|h| is_proxied_name(h.host(), Some(proxied_as)))
 }
 
 async fn session(
@@ -758,6 +767,10 @@ mod tests {
     }
 
     fn harness(running: fn() -> bool) -> Harness {
+        harness_proxied_as(running, Some(PROXIED_AS))
+    }
+
+    fn harness_proxied_as(running: fn() -> bool, proxied_as: Option<&str>) -> Harness {
         let tmp = tempfile::tempdir().unwrap();
         let game = Game::new(tmp.path().join("game"));
         std::fs::create_dir_all(&game.root).unwrap();
@@ -776,7 +789,7 @@ mod tests {
             eml: Default::default(),
             eml_pin: crate::eml::tests::fake_pin(),
             download: crate::eml::tests::fake_download,
-            proxied_as: Some(PROXIED_AS.into()),
+            proxied_as: proxied_as.map(Into::into),
             saves: crate::saves::tests::fake_saves(tmp.path()),
             save_backups_dir: tmp.path().join("save-backups"),
         });
@@ -1476,6 +1489,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_proxied_as_only_local_names_are_served() {
+        let h = harness_proxied_as(|| false, None);
+        let mut req = Request::get("/api/session").body(Body::empty()).unwrap();
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static(PROXIED_AS));
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.contains("open the page by the PC's IP address or as localhost")
+                && !body.contains("https://"),
+            "{body}"
+        );
+        // The PC still sets the PIN by localhost, and gets no Secure cookie.
+        let (status, headers, body) = h
+            .send(LOCAL, json_post("/api/setup", r#"{"pin":"1234"}"#))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(!set.contains("Secure"), "{set}");
+    }
+
+    #[tokio::test]
+    async fn the_proxied_name_may_end_in_a_dot() {
+        let h = harness(|| false);
+        let cookie = h.log_in().await;
+        let mut req = with(
+            &cookie,
+            Request::get("/api/session").body(Body::empty()).unwrap(),
+        );
+        req.headers_mut().insert(
+            header::HOST,
+            HeaderValue::from_static("modremote.example.home."),
+        );
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // It is still the proxied name, so not the PC.
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(!s.setup_allowed && s.lan_url.is_none());
+        // Only one dot.
+        let mut req = Request::get("/api/session").body(Body::empty()).unwrap();
+        req.headers_mut().insert(
+            header::HOST,
+            HeaderValue::from_static("modremote.example.home.."),
+        );
+        let (status, _, _) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn the_proxied_name_is_not_the_pc_without_x_forwarded_for() {
         let h = harness(|| false);
         for host in ["modremote.example.home", "Modremote.Example.Home:8443"] {
@@ -1554,8 +1616,14 @@ mod tests {
         for ok in ["modremote.example.home", "Modremote.Example.Home", "pc"] {
             assert_eq!(parse_proxied_as(ok).as_deref(), Ok(ok));
         }
+        assert_eq!(
+            parse_proxied_as("modremote.example.home.").as_deref(),
+            Ok("modremote.example.home")
+        );
         for bad in [
             "",
+            ".",
+            "localhost.",
             "https://modremote.example.home",
             "modremote.example.home:443",
             "modremote.example.home/",
