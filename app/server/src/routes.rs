@@ -349,11 +349,14 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
 /// to set the header itself rather than pass on a client's, as Caddy does;
 /// a client that sends one directly only gives up being local.
 ///
-/// With `--proxied-as` set, a loopback request also has to be for
-/// `localhost`, the name the server prints and shows for the PC. A proxy
-/// that rewrites `Host` to its upstream address and sets no forwarding
-/// header (nginx's `proxy_pass http://127.0.0.1:8787;` on its own) then
-/// still can't pass its clients off as the PC.
+/// With `--proxied-as` set, only a loopback request for `localhost`, the
+/// name the server prints and shows for the PC, counts. A proxy that
+/// rewrites `Host` to its upstream address and sets no forwarding header
+/// (nginx's `proxy_pass http://127.0.0.1:8787;` on its own) then still
+/// can't pass its clients off as the PC; nor can one that reaches the
+/// server by the PC's LAN address, which looks just like the PC's own
+/// browser there. `serve` refuses a listen address that would leave the PC
+/// no `localhost` to use.
 fn is_local(peer: Peer, headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>) -> bool {
     if headers.contains_key("x-forwarded-for")
         || headers.contains_key(header::FORWARDED)
@@ -362,12 +365,12 @@ fn is_local(peer: Peer, headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>
         return false;
     }
     let remote = peer.remote.ip().to_canonical();
-    if remote.is_loopback() {
-        return proxied_as.is_none()
-            || request_host(headers, uri)
+    if proxied_as.is_some() {
+        return remote.is_loopback()
+            && request_host(headers, uri)
                 .is_some_and(|h| h.host().eq_ignore_ascii_case("localhost"));
     }
-    remote == peer.local.ip().to_canonical()
+    remote.is_loopback() || remote == peer.local.ip().to_canonical()
 }
 
 /// Whether the request is for the `--proxied-as` name, with any port.
@@ -977,7 +980,7 @@ mod tests {
     /// connects from that address, not loopback.
     #[tokio::test]
     async fn the_pc_sets_the_pin_through_its_lan_address() {
-        let h = harness(|| false);
+        let h = harness_proxied_as(|| false, None);
         let (_, _, body) = h
             .send(
                 PC,
@@ -1612,6 +1615,28 @@ mod tests {
             .insert(header::HOST, HeaderValue::from_static("LocalHost:8787"));
         let (status, _, body) = h.send(LOCAL, req).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    /// With --proxied-as, a proxy that reaches the server by the PC's LAN
+    /// address looks just like the PC's own browser there, so neither
+    /// counts as the PC.
+    #[tokio::test]
+    async fn behind_a_proxy_the_lan_address_is_not_the_pc() {
+        let h = harness(|| false);
+        let (_, _, body) = h
+            .send(
+                PC,
+                Request::get("/api/session").body(Body::empty()).unwrap(),
+            )
+            .await;
+        let s: Session = serde_json::from_str(&body).unwrap();
+        assert!(!s.setup_allowed && s.lan_url.is_none());
+
+        let (status, _, body) = h
+            .send(PC, json_post("/api/setup", r#"{"pin":"1234"}"#))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(h.state.auth.needs_setup());
     }
 
     #[tokio::test]

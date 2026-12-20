@@ -80,6 +80,15 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     let needs_setup = auth.needs_setup();
     // Only an address the server listens on is any use to the phone.
     let listen_ip = opts.listen.ip();
+    // Behind a proxy only http://localhost counts as the PC (see
+    // routes::is_local), so the server has to be reachable there.
+    if opts.proxied_as.is_some() && !listen_ip.is_unspecified() && !listen_ip.is_loopback() {
+        anyhow::bail!(
+            "--proxied-as needs --listen on the loopback, e.g. 127.0.0.1:{}, so that the PIN \
+             can be set at http://localhost on this PC",
+            opts.listen.port()
+        );
+    }
     // Behind a proxy, the phone opens the proxy's name.
     let lan_url = match &opts.proxied_as {
         Some(name) => Some(format!("https://{name}/")),

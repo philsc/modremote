@@ -60,7 +60,9 @@ struct Args {
     /// pass on the Host it was asked for (Caddy does; nginx needs
     /// `proxy_set_header Host $host;`), which is how a phone's request
     /// through it is told from the PC's own. Just the name: no scheme,
-    /// port or path, and not localhost or an address.
+    /// port or path, and not localhost or an address. The PC then sets
+    /// the PIN only at http://localhost, so --listen has to be on the
+    /// loopback or 0.0.0.0.
     #[arg(long, value_name = "NAME", value_parser = modremote_server::routes::parse_proxied_as)]
     proxied_as: Option<String>,
     /// Don't open the setup page in a browser when no PIN is set.
