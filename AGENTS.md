@@ -8,7 +8,7 @@ Private information includes:
 
 - Anything from private repositories: their names, owners, branches, files, users, PR titles, and any of their content. Don't reference their PRs or issues either, not even by number or URL.
 - Anything from other private projects, documents, notes, or conversations, including other agent sessions.
-- Details of the maintainer's machines: real usernames, home directory paths, hostnames, IP addresses, and install paths.
+- Details of the maintainer's machines: real usernames, home directory paths, hostnames and domain names, IP addresses (LAN or public), and install paths.
 - Game and account data: real save files and their contents, Steam IDs, character and world names, and server names or passwords.
 - Personal details such as email addresses. The git author line on commits is the only exception.
 
