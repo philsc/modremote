@@ -156,10 +156,29 @@ fn origin_matches(headers: &HeaderMap, host: &Authority, proxied_as: Option<&str
 /// `localhost`, an IP address, or the `--proxied-as` name. Like the others,
 /// with any port: it is the name a rebinding page can't take.
 fn host_allowed(host: &str, proxied_as: Option<&str>) -> bool {
+    is_local_name(host) || proxied_as.is_some_and(|p| host.eq_ignore_ascii_case(p))
+}
+
+/// `localhost` or an IP address: what the PC's own browser opens.
+fn is_local_name(host: &str) -> bool {
     let ip = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || ip.parse::<std::net::IpAddr>().is_ok()
-        || proxied_as.is_some_and(|p| host.eq_ignore_ascii_case(p))
+    host.eq_ignore_ascii_case("localhost") || ip.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Checks a `--proxied-as` value: a bare host name, which is compared with
+/// the host of each request's `Host`. A scheme, port or path would never
+/// match, and `localhost` or an address would make the PC's own browser
+/// count as coming through the proxy, so it could never set the PIN.
+pub fn parse_proxied_as(name: &str) -> Result<String, String> {
+    let authority = name
+        .parse::<Authority>()
+        .ok()
+        .filter(|a| a.as_str() == a.host())
+        .ok_or("expected a bare host name such as modremote.example.home, without a scheme, port or path")?;
+    if is_local_name(authority.host()) {
+        return Err("must be the name the proxy serves, not localhost or an address".into());
+    }
+    Ok(name.to_owned())
 }
 
 pub struct AppError(StatusCode, ApiError);
@@ -281,13 +300,16 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
 /// well be on this PC: it is from whoever the proxy serves, so it never
 /// counts as the PC's. It is told by its `Host` being the `--proxied-as`
 /// name, which only the proxy sends (the PC's own browser uses `localhost`
-/// or an address), or by its carrying `X-Forwarded-For`. The `Host` holds
-/// even for a proxy that sets no `X-Forwarded-For`; the header covers a
-/// proxy that passes on a different name. A proxy has to set the header
-/// itself rather than pass on a client's, as Caddy does; a client that
-/// sends one directly only gives up being local.
+/// or an address), or by its carrying `X-Forwarded-For` or RFC 7239's
+/// `Forwarded`. The `Host` holds even for a proxy that sets neither header;
+/// the headers cover a proxy that passes on a different name. A proxy has
+/// to set the header itself rather than pass on a client's, as Caddy does;
+/// a client that sends one directly only gives up being local.
 fn is_local(peer: Peer, headers: &HeaderMap, proxied_as: Option<&str>) -> bool {
-    if headers.contains_key("x-forwarded-for") || for_proxied_name(headers, proxied_as) {
+    if headers.contains_key("x-forwarded-for")
+        || headers.contains_key(header::FORWARDED)
+        || for_proxied_name(headers, proxied_as)
+    {
         return false;
     }
     let remote = peer.remote.ip().to_canonical();
@@ -1352,5 +1374,38 @@ mod tests {
             .send(LOCAL, json_post("/api/login", r#"{"pin":"1234"}"#))
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_header_is_not_the_pc() {
+        let h = harness(|| false);
+        let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
+        req.headers_mut().insert(
+            header::FORWARDED,
+            HeaderValue::from_static("for=192.168.1.50;proto=https"),
+        );
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(h.state.auth.needs_setup());
+    }
+
+    #[test]
+    fn proxied_as_must_be_a_bare_name() {
+        for ok in ["modremote.example.home", "Modremote.Example.Home", "pc"] {
+            assert_eq!(parse_proxied_as(ok).as_deref(), Ok(ok));
+        }
+        for bad in [
+            "",
+            "https://modremote.example.home",
+            "modremote.example.home:443",
+            "modremote.example.home/",
+            "user@modremote.example.home",
+            "localhost",
+            "LocalHost",
+            "192.168.1.2",
+            "[::1]",
+        ] {
+            assert!(parse_proxied_as(bad).is_err(), "{bad:?}");
+        }
     }
 }

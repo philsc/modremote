@@ -79,8 +79,10 @@ modremote --listen 127.0.0.1:8787 --proxied-as modremote.example.home
 ```
 
 Requests for that name are then let through, but changes only from
-`https://modremote.example.home`. A request for that name, or one that
-carries `X-Forwarded-For`, never counts as the PC's, so phones coming
+`https://modremote.example.home`. Give just the name, without a scheme,
+port or path; `localhost` and addresses are refused. A request for that
+name, or one that carries `X-Forwarded-For` or `Forwarded`, never counts as
+the PC's, so phones coming
 through the proxy can't set the PIN and their wrong PINs count toward the
 wait. A browser on the PC that opens `http://localhost:8787` directly still
 counts as the PC.
