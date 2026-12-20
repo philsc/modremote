@@ -50,7 +50,8 @@ struct Args {
     /// The address and port to serve the page on.
     #[arg(long, default_value = "0.0.0.0:8787")]
     listen: SocketAddr,
-    /// Where to keep the PIN and sessions, and on Windows the log.
+    /// Where to keep the PIN and sessions, and on Windows the log. Given,
+    /// it holds the save backups too.
     #[arg(long)]
     config_dir: Option<PathBuf>,
     /// The name a reverse proxy on this PC serves the page under over
@@ -101,10 +102,17 @@ fn run(args: Args, config_dir: PathBuf) -> Result<()> {
         log::info("the PIN is reset; open the page on this PC to set a new one");
         return Ok(());
     }
+    // An explicit config folder holds the backups too, so that one folder
+    // holds everything.
+    let save_backups_dir = match &args.config_dir {
+        Some(dir) => dir.join("save-backups"),
+        None => modremote_server::default_save_backups_dir(),
+    };
     let opts = Options {
         game_dir: args.game_dir,
         listen: args.listen,
         config_dir,
+        save_backups_dir,
         open_browser: !args.no_browser,
         proxied_as: args.proxied_as,
     };

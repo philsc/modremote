@@ -3,7 +3,9 @@
 use std::future::Future;
 
 use gloo_net::http::{Request, Response};
-use modremote_core::{ApiError, EmlInstallResult, InstallResult, MAX_UPLOAD_BYTES};
+use modremote_core::{
+    ApiError, EmlInstallResult, InstallResult, MAX_UPLOAD_BYTES, SavesBackupResult,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast as _;
@@ -18,9 +20,13 @@ const TIMEOUT_MS: i32 = 20_000;
 /// An upload sends up to [`MAX_UPLOAD_BYTES`], maybe over slow Wi-Fi, and
 /// the server installs it before it answers.
 const UPLOAD_TIMEOUT_MS: i32 = 15 * 60 * 1000;
+/// Copying the save games, which can be hundreds of MB with several
+/// worlds and Steam Cloud's copies, on a slow disk.
+const SAVES_TIMEOUT_MS: i32 = 5 * 60 * 1000;
 /// Installing EML means the PC downloads about 20 MB first, which curl on
-/// the server gives up on after 10 minutes.
-const EML_TIMEOUT_MS: i32 = 11 * 60 * 1000;
+/// the server gives up on after 10 minutes, and then backs up the save
+/// games.
+const EML_TIMEOUT_MS: i32 = 11 * 60 * 1000 + SAVES_TIMEOUT_MS;
 
 /// A request that failed: the server's error, or the network's (status 0).
 #[derive(Clone, Debug)]
@@ -46,6 +52,15 @@ impl Failure {
             message: "The server didn't answer in time.".into(),
             conflicts: Vec::new(),
         }
+    }
+
+    /// Adds `note` to a timeout's message, e.g. that the server may still
+    /// finish what it was asked to do.
+    fn note_if_timeout(mut self, note: &str) -> Failure {
+        if self.status == 0 && self.message == Failure::timeout().message {
+            self.message = format!("{} {note}", self.message);
+        }
+        self
     }
 
     /// The server answered with success, but its body couldn't be read.
@@ -274,12 +289,60 @@ pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
         read_json::<EmlInstallResult>,
     )
     .await?;
+    if !r.installed {
+        return Ok(Some(format!("EML v{} is already installed.", r.version)));
+    }
+    let mut note = format!("Installed EML v{}.", r.version);
+    match r.saves_backup {
+        Some(saves) => {
+            note.push_str(&format!(" The save games were backed up to {saves} first."));
+            note.push_str(&skipped_note(&r.saves_skipped));
+        }
+        None => note.push_str(" No save games were found, so none were backed up."),
+    }
+    if let Some(backup) = r.backup {
+        note.push_str(&format!(" The old dbghelp.dll was moved to {backup}."));
+    }
+    Ok(Some(note))
+}
+
+/// What the page says about the Steam Cloud copies left out of a saves
+/// backup, if any were.
+fn skipped_note(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Steam Cloud's copies in {} were left out; skipped.txt in the backup says why. The game's own saves are all there.",
+        skipped.join(", ")
+    )
+}
+
+/// Has the server copy the save games into a new folder in `backups_dir`,
+/// the folder the status names.
+pub async fn back_up_saves(backups_dir: String) -> Result<Option<String>, Failure> {
+    let r = send(
+        SAVES_TIMEOUT_MS,
+        |s| {
+            Request::post("/api/saves/backup")
+                .abort_signal(Some(s))
+                .build()
+        },
+        read_json::<SavesBackupResult>,
+    )
+    .await
+    // The server doesn't stop when the page gives up.
+    .map_err(|f| {
+        f.note_if_timeout(&format!(
+            "The backup may still finish on the PC, in a new folder in {backups_dir}."
+        ))
+    })?;
     Ok(Some(match r.backup {
-        Some(backup) => format!(
-            "Installed EML v{}. The old dbghelp.dll was moved to {backup}.",
-            r.version
+        Some(dir) => format!(
+            "Backed up the save games to {dir}.{}",
+            skipped_note(&r.skipped)
         ),
-        None => format!("Installed EML v{}.", r.version),
+        None => "No save games were found, so there was nothing to back up.".into(),
     }))
 }
 

@@ -13,7 +13,7 @@ use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use modremote_core::{
     ApiError, EmlInstallResult, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo,
-    PinRequest, Session, Status, valid_pin,
+    PinRequest, SavesBackupResult, Session, Status, valid_pin,
 };
 use serde::Deserialize;
 
@@ -21,6 +21,7 @@ use crate::auth::{Auth, LoginError, SetupError};
 use crate::eml;
 use crate::install::{self, InstallError};
 use crate::mods::Game;
+use crate::saves;
 
 const COOKIE: &str = "modremote_session";
 
@@ -56,6 +57,13 @@ pub struct AppState {
     /// The name a reverse proxy on this PC serves the page under over
     /// HTTPS (`--proxied-as`), which the host check then lets through.
     pub proxied_as: Option<String>,
+    /// Where the game's saves may be.
+    pub saves: saves::Locations,
+    /// Where save backups go: by default `modremote-save-backups` in the
+    /// local app data (see `default_save_backups_dir`), or `save-backups/`
+    /// in the config folder with `--config-dir`. Unlike the game's folder,
+    /// uninstalling the game doesn't delete it.
+    pub save_backups_dir: std::path::PathBuf,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -70,6 +78,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}/disable", post(disable))
         .route("/api/mods/{folder}", delete(delete_mod))
         .route("/api/eml/install", post(install_eml))
+        .route("/api/saves/backup", post(back_up_saves))
         .route(
             "/api/upload",
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
@@ -249,16 +258,21 @@ fn require_game(state: &AppState) -> ApiResult<&Game> {
 /// them in.
 async fn require_stopped(state: &AppState) -> ApiResult<&Game> {
     let game = require_game(state)?;
+    refuse_while_running(state, MODS_RUNNING).await?;
+    Ok(game)
+}
+
+/// Refuses with `message` while the game runs. If the check itself fails,
+/// that's refused too: the game might be running.
+async fn refuse_while_running(state: &AppState, message: &'static str) -> ApiResult<()> {
     let check = state.game_running;
-    // If the check itself fails, nothing is changed: the game might be
-    // loading the mods.
     let running = tokio::task::spawn_blocking(check)
         .await
         .map_err(|e| anyhow::Error::from(e).context("checking whether Enshrouded is running"))?;
     if running {
-        return Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING));
+        return Err(AppError::new(StatusCode::CONFLICT, message));
     }
-    Ok(game)
+    Ok(())
 }
 
 const MODS_RUNNING: &str =
@@ -440,6 +454,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
         eml_version: state.eml_pin.version.to_owned(),
         game_running: tokio::task::spawn_blocking(check).await.unwrap_or(false),
         windows: cfg!(windows),
+        save_backups_dir: state.save_backups_dir.display().to_string(),
     }))
 }
 
@@ -606,6 +621,7 @@ async fn install_eml(
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
             let game = state.game.as_ref().expect("checked by require_stopped");
+            let back_up_saves = || saves::back_up(&state.saves, &state.save_backups_dir);
             eml::install(
                 game,
                 &state.eml,
@@ -614,6 +630,7 @@ async fn install_eml(
                 // The download can take minutes, so the game is checked
                 // again before its folder changes.
                 &state.game_running,
+                &back_up_saves,
                 query.replace,
             )
         })
@@ -640,12 +657,62 @@ async fn install_eml(
                 eml::DINPUT8
             ),
         )),
-        Err(eml::InstallError::Running) => Err(AppError::new(StatusCode::CONFLICT, MODS_RUNNING)),
+        Err(eml::InstallError::Running { saves_backup }) => Err(AppError::new(
+            StatusCode::CONFLICT,
+            match saves_backup {
+                Some(b) => format!(
+                    "{MODS_RUNNING} The save games were backed up to {} first.",
+                    b.display()
+                ),
+                None => MODS_RUNNING.to_owned(),
+            },
+        )),
         Err(eml::InstallError::Download(e)) => {
             Err(AppError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
         }
         Err(eml::InstallError::Other(e)) => Err(e.into()),
     }
+}
+
+const SAVES_RUNNING: &str = "Enshrouded is running and may be writing its saves, so quit it first.";
+
+/// Copies the save games into a new folder in `save_backups_dir`. Refused
+/// while the game runs, which could be writing them. It needs no game
+/// folder: on Windows, the saves can be found without one.
+async fn back_up_saves(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<SavesBackupResult>> {
+    require_login(&state, &headers)?;
+    let changes = state.changes.clone().lock_owned().await;
+    refuse_while_running(&state, SAVES_RUNNING).await?;
+    let (backup, started) = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _changes = changes;
+            let backup = saves::back_up(&state.saves, &state.save_backups_dir)?;
+            // The copy can take a while, and a game that started during
+            // it may have been in the middle of writing a save.
+            let started = backup.is_some() && (state.game_running)();
+            anyhow::Ok((backup, started))
+        })
+        .await
+        .map_err(anyhow::Error::from)??
+    };
+    if let (Some(b), true) = (&backup, started) {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "Enshrouded started while the save games were being backed up to {}, so the backup may hold a half-written save. Quit the game and back up again.",
+                b.dir.display()
+            ),
+        ));
+    }
+    let (backup, skipped) = match backup {
+        Some(b) => (Some(b.dir.display().to_string()), b.skipped),
+        None => (None, Vec::new()),
+    };
+    Ok(Json(SavesBackupResult { backup, skipped }))
 }
 
 #[cfg(test)]
@@ -686,6 +753,8 @@ mod tests {
             eml_pin: crate::eml::tests::fake_pin(),
             download: crate::eml::tests::fake_download,
             proxied_as: Some(PROXIED_AS.into()),
+            saves: crate::saves::tests::fake_saves(tmp.path()),
+            save_backups_dir: tmp.path().join("save-backups"),
         });
         Harness {
             _tmp: tmp,
@@ -1233,6 +1302,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
         assert_eq!(r.backup, None);
+        let saves = r.saves_backup.expect("the saves were backed up");
+        assert!(
+            std::path::Path::new(&saves)
+                .join("saved-games/3ad85aea")
+                .is_file()
+        );
         assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
 
         std::fs::write(h.game.root.join("dbghelp.dll"), "MZ old").unwrap();
@@ -1426,5 +1501,76 @@ mod tests {
         ] {
             assert!(parse_proxied_as(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn backs_up_saves_on_request() {
+        let h = harness(|| false);
+        let backup = || {
+            Request::post("/api/saves/backup")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, _, _) = h.send(PHONE, backup()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let c = h.log_in().await;
+        let (status, _, body) = h.send(PHONE, with(&c, backup())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: SavesBackupResult = serde_json::from_str(&body).unwrap();
+        let dir = std::path::PathBuf::from(r.backup.unwrap());
+        assert!(dir.join("steam-userdata-111/remote/3ad85aea-1").is_file());
+        assert!(r.skipped.is_empty());
+        // The page shows where the backups go.
+        assert_eq!(
+            eml_status(&h, &c).await.save_backups_dir,
+            h.state.save_backups_dir.display().to_string()
+        );
+
+        let running = harness(|| true);
+        let c = running.log_in().await;
+        let (status, _, body) = running.send(PHONE, with(&c, backup())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("writing its saves"), "{body}");
+
+        // The saves can be found without the game's folder.
+        let mut no_game = harness(|| false);
+        Arc::get_mut(&mut no_game.state).unwrap().game = None;
+        let c = no_game.log_in().await;
+        let (status, _, body) = no_game.send(PHONE, with(&c, backup())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn warns_if_the_game_starts_during_a_saves_backup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Not running for the check before the copy, running after it.
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let h = harness(|| CHECKS.fetch_add(1, Ordering::SeqCst) > 0);
+        let c = h.log_in().await;
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::post("/api/saves/backup")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let e: ApiError = serde_json::from_str(&body).unwrap();
+        assert!(e.error.contains("started while"), "{body}");
+        let dirs: Vec<_> = std::fs::read_dir(&h.state.save_backups_dir)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert!(
+            e.error.contains(&*dirs[0].path().display().to_string()),
+            "{body}"
+        );
     }
 }
