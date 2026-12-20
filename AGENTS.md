@@ -12,4 +12,4 @@ Private information includes:
 - Game and account data: real save files and their contents, Steam IDs, character and world names, and server names or passwords.
 - Personal details such as email addresses. The git author line on commits is the only exception.
 
-When a bug was found through private information, describe it in generic terms and reproduce it with made-up data, such as `C:\Users\example`, `example-world`, or an address in `192.168.1.0/24`.
+When a bug was found through private information, describe it in generic terms and reproduce it with made-up data, such as `C:\Users\example`, `example-world`, `example.com`, or an address in a documentation range such as `192.0.2.0/24` (RFC 5737). Home networks often use private ranges such as `192.168.1.0/24`, so a made-up private address can match a real machine; use one only when the code cares about LAN addresses, as the `lan_url` tests do.
