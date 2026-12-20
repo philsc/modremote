@@ -116,11 +116,13 @@ async fn check_host(State(state): State<Arc<AppState>>, req: Request, next: Next
     let host = request_host(req.headers(), req.uri());
     let proxied_as = state.proxied_as.as_deref();
     let Some(host) = host.filter(|h| host_allowed(h.host(), proxied_as)) else {
-        return AppError::new(
-            StatusCode::FORBIDDEN,
-            "open the page by the PC's IP address or as localhost",
-        )
-        .into_response();
+        let message = match proxied_as {
+            Some(name) => {
+                format!("open the page as https://{name}/, by the PC's IP address or as localhost")
+            }
+            None => "open the page by the PC's IP address or as localhost".into(),
+        };
+        return AppError::new(StatusCode::FORBIDDEN, message).into_response();
     };
     let reads = req.method() == Method::GET || req.method() == Method::HEAD;
     if !reads && !origin_matches(req.headers(), &host, proxied_as) {
@@ -278,13 +280,23 @@ async fn refuse_while_running(state: &AppState, message: &'static str) -> ApiRes
 const MODS_RUNNING: &str =
     "Enshrouded is running. It only reads mods when it starts, so quit it first.";
 
-fn with_cookie(token: &str) -> [(header::HeaderName, HeaderValue); 1] {
-    let cookie = format!("{COOKIE}={token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict");
+/// The session cookie, set to `token` for `max_age` seconds. On the
+/// `--proxied-as` name it is `Secure`: that name is only served over HTTPS,
+/// so a phone that once opens it as `http://` doesn't send the cookie in the
+/// clear before the proxy redirects it. Plain `http://` by address or as
+/// `localhost` needs the cookie without.
+fn with_cookie(token: &str, max_age: u64, secure: bool) -> [(header::HeaderName, HeaderValue); 1] {
+    let secure = if secure { "; Secure" } else { "" };
+    let cookie =
+        format!("{COOKIE}={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}");
     [(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie).expect("hex token"),
     )]
 }
+
+/// A year: phones stay logged in.
+const COOKIE_MAX_AGE: u64 = 31_536_000;
 
 /// Both ends of a connection.
 #[derive(Clone, Copy, Debug)]
@@ -372,6 +384,7 @@ async fn setup(
             "the PIN can only be set from a browser on the PC that runs the server",
         ));
     }
+    let secure = for_proxied_name(&headers, &uri, state.proxied_as.as_deref());
     if !valid_pin(&req.pin) {
         return Err(AppError::new(
             StatusCode::BAD_REQUEST,
@@ -379,7 +392,10 @@ async fn setup(
         ));
     }
     match state.auth.set_pin(&req.pin) {
-        Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
+        Ok(token) => Ok((
+            StatusCode::NO_CONTENT,
+            with_cookie(&token, COOKIE_MAX_AGE, secure),
+        )),
         Err(SetupError::PinSet) => Err(AppError::new(StatusCode::CONFLICT, "a PIN is already set")),
         Err(SetupError::Other(e)) => Err(e.into()),
     }
@@ -392,11 +408,15 @@ async fn login(
     uri: Uri,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
+    let secure = for_proxied_name(&headers, &uri, state.proxied_as.as_deref());
     match state.auth.login(
         &req.pin,
         is_local(peer, &headers, &uri, state.proxied_as.as_deref()),
     ) {
-        Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
+        Ok(token) => Ok((
+            StatusCode::NO_CONTENT,
+            with_cookie(&token, COOKIE_MAX_AGE, secure),
+        )),
         Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
         Err(LoginError::Locked(secs)) => Err(AppError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -421,12 +441,16 @@ fn wait_text(secs: u64) -> String {
     }
 }
 
-async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+async fn logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> impl IntoResponse {
     if let Some(token) = session_token(&headers) {
         state.auth.logout(token);
     }
-    let cookie = format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
-    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)])
+    let secure = for_proxied_name(&headers, &uri, state.proxied_as.as_deref());
+    (StatusCode::NO_CONTENT, with_cookie("", 0, secure))
 }
 
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Json<Status>> {
@@ -1407,6 +1431,48 @@ mod tests {
             let (status, _, _) = h.send(LOCAL, req).await;
             assert_eq!(status, want, "{origin}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_cookie_is_secure_on_the_proxied_name() {
+        let h = harness(|| false);
+        let (_, headers, _) = h
+            .send(LOCAL, json_post("/api/setup", r#"{"pin":"1234"}"#))
+            .await;
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(!set.contains("Secure"), "{set}");
+
+        let login = || proxied(json_post("/api/login", r#"{"pin":"1234"}"#));
+        let (status, headers, _) = h.send(LOCAL, login()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(set.ends_with("; Secure"), "{set}");
+        let cookie = cookie_of(&headers);
+
+        let logout = proxied(with(
+            &cookie,
+            Request::post("/api/logout").body(Body::empty()).unwrap(),
+        ));
+        let (status, headers, _) = h.send(LOCAL, logout).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.contains("Max-Age=0") && set.ends_with("; Secure"),
+            "{set}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_host_is_told_the_proxied_name() {
+        let h = harness(|| false);
+        let mut req = Request::get("/api/session").body(Body::empty()).unwrap();
+        req.headers_mut().insert(
+            header::HOST,
+            HeaderValue::from_static("modremote.example.hom"),
+        );
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("https://modremote.example.home/"), "{body}");
     }
 
     #[tokio::test]
