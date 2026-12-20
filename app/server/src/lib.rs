@@ -54,6 +54,13 @@ pub fn config_file(config_dir: &std::path::Path) -> PathBuf {
     config_dir.join("config.json")
 }
 
+/// Whether a browser opening `localhost` reaches a server listening on `ip`.
+fn listens_on_localhost(ip: std::net::IpAddr) -> bool {
+    ip.is_unspecified()
+        || ip == std::net::Ipv4Addr::LOCALHOST
+        || ip == std::net::Ipv6Addr::LOCALHOST
+}
+
 pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     let game_dir = match opts.game_dir {
         Some(dir) => {
@@ -81,11 +88,13 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     // Only an address the server listens on is any use to the phone.
     let listen_ip = opts.listen.ip();
     // Behind a proxy only http://localhost counts as the PC (see
-    // routes::is_local), so the server has to be reachable there.
-    if opts.proxied_as.is_some() && !listen_ip.is_unspecified() && !listen_ip.is_loopback() {
+    // routes::is_local), so the server has to be reachable there: on an
+    // address localhost resolves to (not, say, 127.0.0.2), or on all of
+    // them.
+    if opts.proxied_as.is_some() && !listens_on_localhost(listen_ip) {
         anyhow::bail!(
-            "--proxied-as needs --listen on the loopback, e.g. 127.0.0.1:{}, so that the PIN \
-             can be set at http://localhost on this PC",
+            "--proxied-as needs --listen on 127.0.0.1, [::1] or 0.0.0.0, e.g. 127.0.0.1:{}, \
+             so that the PIN can be set at http://localhost on this PC",
             opts.listen.port()
         );
     }
@@ -180,5 +189,20 @@ fn open_browser(url: &str) {
         .spawn();
     if let Err(e) = result {
         log::info(format!("couldn't open a browser: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localhost_reaches_only_its_own_addresses() {
+        for ok in ["127.0.0.1", "::1", "0.0.0.0", "::"] {
+            assert!(listens_on_localhost(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in ["127.0.0.2", "192.168.1.2", "fe80::1"] {
+            assert!(!listens_on_localhost(bad.parse().unwrap()), "{bad}");
+        }
     }
 }

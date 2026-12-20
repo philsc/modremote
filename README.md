@@ -115,15 +115,16 @@ Requests for that name are then let through, but changes only from
 port or path; `localhost` and addresses are refused. The proxy has to serve
 HTTPS on the default port, 443: phones are told to open
 `https://modremote.example.home/`, without a port. A request for that
-name, or one that carries `X-Forwarded-For` or `Forwarded`, never counts as
-the PC's, so phones coming
+name, or one that carries `X-Forwarded-For`, `Forwarded` or another header
+only proxies set (`X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`),
+never counts as the PC's, so phones coming
 through the proxy can't set the PIN and their wrong PINs count toward the
 wait. A browser on the PC that opens `http://localhost:8787` directly still
 counts as the PC. With `--proxied-as`, nothing else does: not
 `127.0.0.1`, and not the PC's LAN address, so that a proxy that rewrites
 `Host` to its upstream address can't pass phones off as the PC either. A
-`--listen` address other than the loopback or `0.0.0.0` is refused with
-`--proxied-as`, as it would leave no `localhost` to set the PIN at.
+`--listen` address other than `127.0.0.1`, `[::1]` or `0.0.0.0` is refused
+with `--proxied-as`, as it would leave no `localhost` to set the PIN at.
 
 The proxy has to pass on the name it was asked for in `Host`. Caddy's
 `reverse_proxy` does that and sets `X-Forwarded-For` as it is. nginx needs
@@ -134,6 +135,11 @@ proxy_pass http://127.0.0.1:8787;
 proxy_set_header Host $host;
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 ```
+
+Point the proxy at `127.0.0.1` (or `[::1]`), never at `localhost`. A proxy
+whose upstream is `localhost` and that sets none of those headers, such as
+nginx with only `proxy_pass http://localhost:8787;`, sends what the PC's
+own browser sends, so the program can't tell its phones from the PC.
 
 ## Install on Windows
 

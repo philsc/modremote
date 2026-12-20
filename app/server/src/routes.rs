@@ -343,23 +343,25 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
 /// well be on this PC: it is from whoever the proxy serves, so it never
 /// counts as the PC's. It is told by its `Host` being the `--proxied-as`
 /// name, which only the proxy sends (the PC's own browser uses `localhost`
-/// or an address), or by its carrying `X-Forwarded-For` or RFC 7239's
-/// `Forwarded`. The `Host` holds even for a proxy that sets neither header;
-/// the headers cover a proxy that passes on a different name. A proxy has
-/// to set the header itself rather than pass on a client's, as Caddy does;
-/// a client that sends one directly only gives up being local.
+/// or an address), or by its carrying a header only proxies set
+/// ([`PROXY_HEADERS`]). The `Host` holds even for a proxy that sets none of
+/// them; the headers cover a proxy that passes on a different name. A
+/// proxy has to set `X-Forwarded-For` itself rather than pass on a
+/// client's, as Caddy does; a client that sends one directly only gives up
+/// being local.
 ///
 /// With `--proxied-as` set, only a loopback request for `localhost`, the
 /// name the server prints and shows for the PC, counts. A proxy that
-/// rewrites `Host` to its upstream address and sets no forwarding header
-/// (nginx's `proxy_pass http://127.0.0.1:8787;` on its own) then still
-/// can't pass its clients off as the PC; nor can one that reaches the
-/// server by the PC's LAN address, which looks just like the PC's own
-/// browser there. `serve` refuses a listen address that would leave the PC
-/// no `localhost` to use.
+/// rewrites `Host` to an address it reaches the server by and sets no
+/// forwarding header (nginx's `proxy_pass http://127.0.0.1:8787;` on its
+/// own) then still can't pass its clients off as the PC; nor can one that
+/// reaches the server by the PC's LAN address, which looks just like the
+/// PC's own browser there. One whose upstream is written as `localhost`
+/// can't be told from the PC's browser, so the README says to use
+/// `127.0.0.1`. `serve` refuses a listen address that would leave the PC no
+/// `localhost` to use.
 fn is_local(peer: Peer, headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>) -> bool {
-    if headers.contains_key("x-forwarded-for")
-        || headers.contains_key(header::FORWARDED)
+    if PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
         || for_proxied_name(headers, uri, proxied_as)
     {
         return false;
@@ -372,6 +374,16 @@ fn is_local(peer: Peer, headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>
     }
     remote.is_loopback() || remote == peer.local.ip().to_canonical()
 }
+
+/// Headers that only a proxy sets, which a browser never sends on its own:
+/// RFC 7239's `Forwarded` and the common `X-Forwarded-*` and `X-Real-IP`.
+const PROXY_HEADERS: &[&str] = &[
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+];
 
 /// Whether the request is for the `--proxied-as` name, with any port.
 fn for_proxied_name(headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>) -> bool {
@@ -1703,13 +1715,18 @@ mod tests {
     #[tokio::test]
     async fn a_forwarded_header_is_not_the_pc() {
         let h = harness(|| false);
-        let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
-        req.headers_mut().insert(
-            header::FORWARDED,
-            HeaderValue::from_static("for=192.168.1.50;proto=https"),
-        );
-        let (status, _, body) = h.send(LOCAL, req).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        for (name, value) in [
+            ("forwarded", "for=192.168.1.50;proto=https"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "modremote.example.home"),
+            ("x-real-ip", "192.168.1.50"),
+        ] {
+            let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
+            req.headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+            let (status, _, body) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+        }
         assert!(h.state.auth.needs_setup());
     }
 
