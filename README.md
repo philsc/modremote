@@ -80,7 +80,9 @@ modremote --listen 127.0.0.1:8787 --proxied-as modremote.example.home
 
 Requests for that name are then let through, but changes only from
 `https://modremote.example.home`. Give just the name, without a scheme,
-port or path; `localhost` and addresses are refused. A request for that
+port or path; `localhost` and addresses are refused. The proxy has to serve
+HTTPS on the default port, 443: phones are told to open
+`https://modremote.example.home/`, without a port. A request for that
 name, or one that carries `X-Forwarded-For` or `Forwarded`, never counts as
 the PC's, so phones coming
 through the proxy can't set the PIN and their wrong PINs count toward the
@@ -189,7 +191,7 @@ program until it restarts.
                      (default: %APPDATA%\modremote or ~/.config/modremote)
 --no-browser         don't open the PIN setup page on start
 --proxied-as <NAME>  the name a reverse proxy on this PC serves the page under
-                     over HTTPS (see "Behind a reverse proxy")
+                     over HTTPS on port 443 (see "Behind a reverse proxy")
 --reset-pin          forget the PIN and log out every device, then exit
 ```
 

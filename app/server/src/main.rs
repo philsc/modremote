@@ -54,8 +54,8 @@ struct Args {
     #[arg(long)]
     config_dir: Option<PathBuf>,
     /// The name a reverse proxy on this PC serves the page under over
-    /// HTTPS, e.g. modremote.example.home: requests for it are let
-    /// through, and phones are told to open https://NAME/. The proxy has to
+    /// HTTPS on port 443, e.g. modremote.example.home: requests for it are
+    /// let through, and phones are told to open https://NAME/. The proxy has to
     /// pass on the Host it was asked for (Caddy does; nginx needs
     /// `proxy_set_header Host $host;`), which is how a phone's request
     /// through it is told from the PC's own. Just the name: no scheme,
