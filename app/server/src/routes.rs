@@ -56,8 +56,10 @@ pub struct AppState {
     pub download: eml::Download,
     /// Where the game's saves may be.
     pub saves: saves::Locations,
-    /// Where save backups go: `save-backups/` in the config folder, which,
-    /// unlike the game's folder, uninstalling the game doesn't delete.
+    /// Where save backups go: by default `modremote-save-backups` in the
+    /// local app data (see `default_save_backups_dir`), or `save-backups/`
+    /// in the config folder with `--config-dir`. Unlike the game's folder,
+    /// uninstalling the game doesn't delete it.
     pub save_backups_dir: std::path::PathBuf,
 }
 
@@ -376,6 +378,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
         eml_version: state.eml_pin.version.to_owned(),
         game_running: tokio::task::spawn_blocking(check).await.unwrap_or(false),
         windows: cfg!(windows),
+        save_backups_dir: state.save_backups_dir.display().to_string(),
     }))
 }
 
@@ -597,7 +600,7 @@ async fn install_eml(
 
 const SAVES_RUNNING: &str = "Enshrouded is running and may be writing its saves, so quit it first.";
 
-/// Copies the save games into a new folder in `save-backups/`. Refused
+/// Copies the save games into a new folder in `save_backups_dir`. Refused
 /// while the game runs, which could be writing them. It needs no game
 /// folder: on Windows, the saves can be found without one.
 async fn back_up_saves(
@@ -625,13 +628,15 @@ async fn back_up_saves(
             StatusCode::CONFLICT,
             format!(
                 "Enshrouded started while the save games were being backed up to {}, so the backup may hold a half-written save. Quit the game and back up again.",
-                b.display()
+                b.dir.display()
             ),
         ));
     }
-    Ok(Json(SavesBackupResult {
-        backup: backup.map(|p| p.display().to_string()),
-    }))
+    let (backup, skipped) = match backup {
+        Some(b) => (Some(b.dir.display().to_string()), b.skipped),
+        None => (None, Vec::new()),
+    };
+    Ok(Json(SavesBackupResult { backup, skipped }))
 }
 
 #[cfg(test)]
@@ -1250,6 +1255,12 @@ mod tests {
         let r: SavesBackupResult = serde_json::from_str(&body).unwrap();
         let dir = std::path::PathBuf::from(r.backup.unwrap());
         assert!(dir.join("steam-userdata-111/remote/3ad85aea-1").is_file());
+        assert!(r.skipped.is_empty());
+        // The page shows where the backups go.
+        assert_eq!(
+            eml_status(&h, &c).await.save_backups_dir,
+            h.state.save_backups_dir.display().to_string()
+        );
 
         let running = harness(|| true);
         let c = running.log_in().await;

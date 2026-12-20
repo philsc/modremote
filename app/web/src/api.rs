@@ -294,7 +294,10 @@ pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
     }
     let mut note = format!("Installed EML v{}.", r.version);
     match r.saves_backup {
-        Some(saves) => note.push_str(&format!(" The save games were backed up to {saves} first.")),
+        Some(saves) => {
+            note.push_str(&format!(" The save games were backed up to {saves} first."));
+            note.push_str(&skipped_note(&r.saves_skipped));
+        }
         None => note.push_str(" No save games were found, so none were backed up."),
     }
     if let Some(backup) = r.backup {
@@ -303,8 +306,21 @@ pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
     Ok(Some(note))
 }
 
-/// Has the server copy the save games into a new backup folder.
-pub async fn back_up_saves() -> Result<Option<String>, Failure> {
+/// What the page says about the Steam Cloud copies left out of a saves
+/// backup, if any were.
+fn skipped_note(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Steam Cloud's copies in {} were left out; skipped.txt in the backup says why. The game's own saves are all there.",
+        skipped.join(", ")
+    )
+}
+
+/// Has the server copy the save games into a new folder in `backups_dir`,
+/// the folder the status names.
+pub async fn back_up_saves(backups_dir: String) -> Result<Option<String>, Failure> {
     let r = send(
         SAVES_TIMEOUT_MS,
         |s| {
@@ -317,10 +333,15 @@ pub async fn back_up_saves() -> Result<Option<String>, Failure> {
     .await
     // The server doesn't stop when the page gives up.
     .map_err(|f| {
-        f.note_if_timeout("The backup may still finish on the PC, in a new folder in save-backups.")
+        f.note_if_timeout(&format!(
+            "The backup may still finish on the PC, in a new folder in {backups_dir}."
+        ))
     })?;
     Ok(Some(match r.backup {
-        Some(dir) => format!("Backed up the save games to {dir}."),
+        Some(dir) => format!(
+            "Backed up the save games to {dir}.{}",
+            skipped_note(&r.skipped)
+        ),
         None => "No save games were found, so there was nothing to back up.".into(),
     }))
 }

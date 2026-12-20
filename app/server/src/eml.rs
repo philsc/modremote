@@ -19,6 +19,7 @@ use modremote_core::{Eml, EmlInstallResult};
 use sha2::{Digest, Sha256};
 
 use crate::mods::{self, Game};
+use crate::saves;
 
 /// The name the game loads EML by, and the one the server installs.
 pub const DBGHELP: &str = "dbghelp.dll";
@@ -137,7 +138,7 @@ impl From<anyhow::Error> for InstallError {
 }
 
 /// Backs up the save games and returns where they went, if there were any.
-pub type BackUpSaves<'a> = &'a dyn Fn() -> Result<Option<PathBuf>>;
+pub type BackUpSaves<'a> = &'a dyn Fn() -> Result<Option<saves::Backup>>;
 
 /// Installs the pinned EML as `dbghelp.dll`. Another `dbghelp.dll` is
 /// refused unless `replace`, in which case it's moved to `mods-backup/`.
@@ -159,11 +160,18 @@ pub fn install(
     back_up_saves: BackUpSaves,
     replace: bool,
 ) -> Result<EmlInstallResult, InstallError> {
-    let result = |(backup, saves_backup): (Option<PathBuf>, Option<PathBuf>)| EmlInstallResult {
-        version: pin.version.to_owned(),
-        backup: backup.map(|p| p.display().to_string()),
-        saves_backup: saves_backup.map(|p| p.display().to_string()),
-        installed: true,
+    let result = |(backup, saves_backup): (Option<PathBuf>, Option<saves::Backup>)| {
+        let (saves_backup, saves_skipped) = match saves_backup {
+            Some(b) => (Some(b.dir.display().to_string()), b.skipped),
+            None => (None, Vec::new()),
+        };
+        EmlInstallResult {
+            version: pin.version.to_owned(),
+            backup: backup.map(|p| p.display().to_string()),
+            saves_backup,
+            saves_skipped,
+            installed: true,
+        }
     };
     match checker.check(game, pin)? {
         Eml::Current => {
@@ -201,7 +209,7 @@ fn install_from(
     running: &dyn Fn() -> bool,
     back_up_saves: BackUpSaves,
     staging: &Path,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), InstallError> {
+) -> Result<(Option<PathBuf>, Option<saves::Backup>), InstallError> {
     let new = staging.join(DBGHELP);
     download(&pin.url, &new, MAX_DOWNLOAD_BYTES).map_err(InstallError::Download)?;
     let hash = sha256_of(&new)?;
@@ -225,10 +233,12 @@ fn install_from(
     replace_dbghelp(game, running, &new)
         .map(|backup| (backup, saves_backup.clone()))
         .map_err(|e| match (e, saves_backup) {
-            (InstallError::Running { .. }, saves_backup) => InstallError::Running { saves_backup },
+            (InstallError::Running { .. }, saves_backup) => InstallError::Running {
+                saves_backup: saves_backup.map(|b| b.dir),
+            },
             (InstallError::Other(e), Some(b)) => InstallError::Other(e.context(format!(
                 "EML wasn't installed, but the save games were backed up to {}",
-                b.display()
+                b.dir.display()
             ))),
             (e, _) => e,
         })
@@ -464,8 +474,15 @@ pub(crate) mod tests {
         bail!("no network")
     }
 
-    fn no_saves() -> Result<Option<PathBuf>> {
+    fn no_saves() -> Result<Option<saves::Backup>> {
         Ok(None)
+    }
+
+    fn saves_at(dir: &str) -> Option<saves::Backup> {
+        Some(saves::Backup {
+            dir: PathBuf::from(dir),
+            skipped: Vec::new(),
+        })
     }
 
     #[test]
@@ -480,7 +497,10 @@ pub(crate) mod tests {
             calls.set(calls.get() + 1);
             // Nothing in the game's folder has changed yet.
             assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
-            Ok(Some(PathBuf::from("/backups/saves-1")))
+            Ok(Some(saves::Backup {
+                dir: PathBuf::from("/backups/saves-1"),
+                skipped: vec!["steam-userdata-111".to_owned()],
+            }))
         };
 
         // A bad download backs up nothing.
@@ -508,6 +528,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(r.saves_backup.as_deref(), Some("/backups/saves-1"));
+        assert_eq!(r.saves_skipped, ["steam-userdata-111"]);
         assert!(r.installed);
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), FAKE_DLL);
 
@@ -530,7 +551,7 @@ pub(crate) mod tests {
     fn a_failed_saves_backup_installs_nothing() {
         let (_tmp, game) = game();
         fs::write(game.root.join(DBGHELP), "MZ old").unwrap();
-        let fail = || -> Result<Option<PathBuf>> { bail!("disk full") };
+        let fail = || -> Result<Option<saves::Backup>> { bail!("disk full") };
         let e = install(
             &game,
             &Checker::default(),
@@ -712,7 +733,7 @@ pub(crate) mod tests {
         let back_up = || {
             assert_eq!(checks.get(), 1);
             backed_up.set(true);
-            Ok(Some(PathBuf::from("/backups/saves-1")))
+            Ok(saves_at("/backups/saves-1"))
         };
         let e = install(
             &game,

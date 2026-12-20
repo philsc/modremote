@@ -375,6 +375,9 @@ fn Manager() -> impl IntoView {
     // The saves are found without the game's folder, so backing them up
     // doesn't need one.
     let saves_locked = move || busy.get() || status.get().is_none() || running();
+    // Where the server puts save backups. The button is locked until the
+    // status, and with it this, is known.
+    let backups_dir = move || status.get().map(|s| s.save_backups_dir).unwrap_or_default();
 
     // Runs a change, then shows the mods as they are now.
     let change = move |fut: Action| {
@@ -456,13 +459,21 @@ fn Manager() -> impl IntoView {
 
         <section class="saves">
             <button
-                on:click=move |_| change(Box::pin(api::back_up_saves()))
+                on:click=move |_| {
+                    let dir = backups_dir();
+                    change(Box::pin(api::back_up_saves(dir)))
+                }
                 prop:disabled=saves_locked
             >
                 "Back up save games"
             </button>
             <p class="muted">
-                "Copies the save games into a new folder on the PC, in modremote-save-backups in the local app data, which is also done before EML is installed. Old backups are kept until you delete them."
+                {move || {
+                    format!(
+                        "Copies the save games into a new folder on the PC, in {}, which is also done before EML is installed. Old backups are kept until you delete them.",
+                        backups_dir(),
+                    )
+                }}
             </p>
         </section>
 

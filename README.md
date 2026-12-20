@@ -67,7 +67,8 @@ Every one of these that exists is copied:
   Once the game's own saves are copied, a Steam Cloud copy that can't be
   copied (e.g. another account's, or a file Steam holds open while it
   syncs) is left out instead of failing the backup, and listed with the
-  reason in the backup's `skipped.txt` and the log.
+  reason in the backup's `skipped.txt` and the log. The page names the
+  copies left out.
 
 To restore, quit the game and Steam, and copy a folder's contents back.
 

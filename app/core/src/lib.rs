@@ -71,6 +71,10 @@ pub struct Status {
     /// Whether the server runs on Windows. Elsewhere the game runs under
     /// Proton, where EML needs a Steam launch option.
     pub windows: bool,
+    /// The folder on the PC that save backups go into, each in a new
+    /// folder of its own.
+    #[serde(default)]
+    pub save_backups_dir: String,
 }
 
 /// EML, the mod loader, in the game's folder: a proxy DLL that the game
@@ -104,6 +108,11 @@ pub struct EmlInstallResult {
     /// Where the save games were backed up first, if any were found.
     #[serde(default)]
     pub saves_backup: Option<String>,
+    /// The Steam Cloud copies left out of the saves backup, by their
+    /// folder in it, e.g. `steam-userdata-111`. The backup's `skipped.txt`
+    /// says why.
+    #[serde(default)]
+    pub saves_skipped: Vec<String>,
     /// Whether EML was installed now, rather than already there, in which
     /// case nothing was backed up.
     #[serde(default)]
@@ -116,6 +125,10 @@ pub struct SavesBackupResult {
     /// The folder the saves were copied to, or none if no save folder was
     /// found.
     pub backup: Option<String>,
+    /// The Steam Cloud copies left out of the backup, as in
+    /// [`EmlInstallResult::saves_skipped`].
+    #[serde(default)]
+    pub skipped: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
