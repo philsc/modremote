@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Authority};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -104,12 +104,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// otherwise get to send the session cookie with an upload or a delete,
 /// which need no CORS preflight.
 async fn check_host(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<Authority>().ok())
-        .or_else(|| req.uri().authority().cloned());
+    let host = request_host(req.headers(), req.uri());
     let proxied_as = state.proxied_as.as_deref();
     let Some(host) = host.filter(|h| host_allowed(h.host(), proxied_as)) else {
         return AppError::new(
@@ -127,6 +122,17 @@ async fn check_host(State(state): State<Arc<AppState>>, req: Request, next: Next
         .into_response();
     }
     next.run(req).await
+}
+
+/// The host a request is for: its `Host`, or for a request without one, the
+/// authority of an absolute-form request line. The host check and
+/// [`is_local`] both use this, so they always agree on it.
+fn request_host(headers: &HeaderMap, uri: &Uri) -> Option<Authority> {
+    headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<Authority>().ok())
+        .or_else(|| uri.authority().cloned())
 }
 
 /// Whether the request has no `Origin` (it isn't from a browser) or one
@@ -305,10 +311,10 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
 /// the headers cover a proxy that passes on a different name. A proxy has
 /// to set the header itself rather than pass on a client's, as Caddy does;
 /// a client that sends one directly only gives up being local.
-fn is_local(peer: Peer, headers: &HeaderMap, proxied_as: Option<&str>) -> bool {
+fn is_local(peer: Peer, headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>) -> bool {
     if headers.contains_key("x-forwarded-for")
         || headers.contains_key(header::FORWARDED)
-        || for_proxied_name(headers, proxied_as)
+        || for_proxied_name(headers, uri, proxied_as)
     {
         return false;
     }
@@ -316,24 +322,21 @@ fn is_local(peer: Peer, headers: &HeaderMap, proxied_as: Option<&str>) -> bool {
     remote.is_loopback() || remote == peer.local.ip().to_canonical()
 }
 
-/// Whether the request's `Host` is the `--proxied-as` name, with any port.
-fn for_proxied_name(headers: &HeaderMap, proxied_as: Option<&str>) -> bool {
+/// Whether the request is for the `--proxied-as` name, with any port.
+fn for_proxied_name(headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>) -> bool {
     let Some(proxied_as) = proxied_as else {
         return false;
     };
-    headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<Authority>().ok())
-        .is_some_and(|h| h.host().eq_ignore_ascii_case(proxied_as))
+    request_host(headers, uri).is_some_and(|h| h.host().eq_ignore_ascii_case(proxied_as))
 }
 
 async fn session(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Json<Session> {
-    let local = is_local(peer, &headers, state.proxied_as.as_deref());
+    let local = is_local(peer, &headers, &uri, state.proxied_as.as_deref());
     Json(Session {
         logged_in: logged_in(&state, &headers),
         needs_setup: state.auth.needs_setup(),
@@ -346,9 +349,10 @@ async fn setup(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
+    uri: Uri,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    if !is_local(peer, &headers, state.proxied_as.as_deref()) {
+    if !is_local(peer, &headers, &uri, state.proxied_as.as_deref()) {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
             "the PIN can only be set from a browser on the PC that runs the server",
@@ -371,11 +375,12 @@ async fn login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
+    uri: Uri,
     Json(req): Json<PinRequest>,
 ) -> ApiResult<impl IntoResponse> {
     match state.auth.login(
         &req.pin,
-        is_local(peer, &headers, state.proxied_as.as_deref()),
+        is_local(peer, &headers, &uri, state.proxied_as.as_deref()),
     ) {
         Ok(token) => Ok((StatusCode::NO_CONTENT, with_cookie(&token))),
         Err(LoginError::WrongPin) => Err(AppError::new(StatusCode::UNAUTHORIZED, "wrong PIN")),
@@ -693,7 +698,7 @@ mod tests {
         /// Sends a request from `from`, with `cookie` if given.
         async fn send(&self, from: [u8; 4], req: Request<Body>) -> (StatusCode, HeaderMap, String) {
             let mut req = req;
-            if !req.headers().contains_key(header::HOST) {
+            if !req.headers().contains_key(header::HOST) && req.uri().authority().is_none() {
                 let host = if from == LOCAL {
                     "localhost:8787"
                 } else {
@@ -1339,6 +1344,20 @@ mod tests {
             let (status, _, body) = h.send(LOCAL, req).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{host}: {body}");
         }
+        assert!(h.state.auth.needs_setup());
+    }
+
+    #[tokio::test]
+    async fn the_proxied_name_in_the_request_line_is_not_the_pc() {
+        let h = harness(|| false);
+        // An absolute-form request line and no Host: the host check takes the
+        // name from the request line, and so must the local check.
+        let req = json_post(
+            "http://modremote.example.home/api/setup",
+            r#"{"pin":"1234"}"#,
+        );
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(h.state.auth.needs_setup());
     }
 
