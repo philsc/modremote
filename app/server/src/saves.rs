@@ -187,6 +187,12 @@ fn utc(secs: u64) -> String {
 /// Copies every save folder in `locations` into a new folder in
 /// `backups_dir` and returns it, or `None` if there was no save folder to
 /// copy. A backup that fails partway is removed.
+///
+/// Steam Cloud's copies are best-effort once one of the game's own save
+/// folders has been copied: one that can't be copied, e.g. another Steam
+/// account's or a file Steam holds open while it syncs, is left out,
+/// logged and listed in `SKIPPED_FILE` in the backup, rather than failing
+/// the backup and with it an EML install.
 pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<PathBuf>> {
     let sources = locations.sources();
     if sources.is_empty() {
@@ -213,14 +219,37 @@ pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<PathB
             Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
         }
     }
-    let copied = sources.iter().try_for_each(|(name, dir)| {
-        copy_dir(dir, &dest.join(name)).with_context(|| format!("backing up {}", dir.display()))
-    });
-    if let Err(e) = copied {
+    if let Err(e) = copy_sources(&sources, &dest) {
         let _ = fs::remove_dir_all(&dest);
         return Err(e);
     }
     Ok(Some(dest))
+}
+
+/// The file in a backup that lists the Steam Cloud copies left out of it.
+pub const SKIPPED_FILE: &str = "skipped.txt";
+
+fn copy_sources(sources: &[(String, PathBuf)], dest: &Path) -> Result<()> {
+    let mut saved_games_copied = false;
+    let mut skipped = String::new();
+    // `sources` lists the game's own folders first.
+    for (name, dir) in sources {
+        let target = dest.join(name);
+        match copy_dir(dir, &target).with_context(|| format!("backing up {}", dir.display())) {
+            Ok(()) => saved_games_copied |= name.starts_with("saved-games"),
+            Err(e) if saved_games_copied && name.starts_with("steam-userdata-") => {
+                let _ = fs::remove_dir_all(&target);
+                crate::log::info(format!("left out of the saves backup: {e:#}"));
+                skipped.push_str(&format!("{name}: {e:#}\n"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !skipped.is_empty() {
+        let file = dest.join(SKIPPED_FILE);
+        fs::write(&file, skipped).with_context(|| format!("writing {}", file.display()))?;
+    }
+    Ok(())
 }
 
 /// Copies the folder `from` to the new folder `to`. Links are left out:
@@ -321,11 +350,40 @@ pub(crate) mod tests {
         assert_eq!(names, ["saved-games", "steam-userdata-111"]);
     }
 
+    /// Makes `dir` unreadable, or returns false if it can still be read,
+    /// as it can by root, in which case there is nothing to test.
+    #[cfg(unix)]
+    fn make_unreadable(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::read_dir(dir).is_err()
+    }
+
+    #[cfg(unix)]
+    fn make_readable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_failed_backup_is_removed() {
-        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let locations = fake_saves(tmp.path());
+        let unreadable = tmp.path().join("Saved Games/Enshrouded");
+        if !make_unreadable(&unreadable) {
+            return;
+        }
+        let backups = tmp.path().join("save-backups");
+        let e = back_up(&locations, &backups).unwrap_err();
+        make_readable(&unreadable);
+        assert!(format!("{e:#}").contains("backing up"), "{e:#}");
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_steam_copy_is_left_out() {
         let tmp = tempfile::tempdir().unwrap();
         let locations = fake_saves(tmp.path());
         let unreadable = tmp
@@ -333,15 +391,39 @@ pub(crate) mod tests {
             .join("Steam/userdata/111")
             .join(APP_ID)
             .join("remote");
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-        // Root reads it anyway, and then there is nothing to test.
-        if fs::read_dir(&unreadable).is_ok() {
+        if !make_unreadable(&unreadable) {
             return;
         }
         let backups = tmp.path().join("save-backups");
-        let e = back_up(&locations, &backups).unwrap_err();
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(format!("{e:#}").contains("backing up"), "{e:#}");
+        let dest = back_up(&locations, &backups);
+        make_readable(&unreadable);
+        let dest = dest.unwrap().unwrap();
+        assert!(dest.join("saved-games/3ad85aea").is_file());
+        assert!(!dest.join("steam-userdata-111").exists());
+        let skipped = fs::read_to_string(dest.join(SKIPPED_FILE)).unwrap();
+        assert!(skipped.starts_with("steam-userdata-111: "), "{skipped}");
+    }
+
+    /// Without the game's own saves, Steam Cloud's copy may be the only
+    /// one, so it isn't left out.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_steam_copy_fails_without_saved_games() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut locations = fake_saves(tmp.path());
+        locations.saved_games.clear();
+        let unreadable = tmp
+            .path()
+            .join("Steam/userdata/111")
+            .join(APP_ID)
+            .join("remote");
+        if !make_unreadable(&unreadable) {
+            return;
+        }
+        let backups = tmp.path().join("save-backups");
+        let e = back_up(&locations, &backups);
+        make_readable(&unreadable);
+        assert!(format!("{:#}", e.unwrap_err()).contains("backing up"));
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
     }
 

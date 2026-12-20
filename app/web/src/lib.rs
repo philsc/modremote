@@ -462,7 +462,7 @@ fn Manager() -> impl IntoView {
                 "Back up save games"
             </button>
             <p class="muted">
-                "Copies the save games into a new folder in Mod Remote's save-backups, which is also done before EML is installed. Old backups are kept until you delete them."
+                "Copies the save games into a new folder on the PC, in modremote-save-backups in the local app data, which is also done before EML is installed. Old backups are kept until you delete them."
             </p>
         </section>
 

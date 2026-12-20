@@ -46,9 +46,11 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
 
 Before EML is installed, and whenever you press **Back up save games**, the
 save games are copied into a new folder,
-`save-backups/saves-<UTC time>/` in Mod Remote's config folder
-(`%APPDATA%\modremote` or `~/.config/modremote`). That folder survives
-uninstalling the game, which deletes the game's folder. Nothing deletes old
+`saves-<UTC time>/` in `%LOCALAPPDATA%\modremote-save-backups` (on Linux,
+`~/.local/share/modremote-save-backups`), or in `save-backups` in the
+`--config-dir` folder if one is given. That folder survives uninstalling
+the game, which deletes the game's folder, and uninstalling Mod Remote, and
+a roaming Windows profile doesn't sync it. Nothing deletes old
 backups, so delete them once you don't need them. It's refused while
 Enshrouded runs, since the game could be writing its saves.
 
@@ -62,6 +64,10 @@ Every one of these that exists is copied:
   in the library the game is in.
 - `steam-userdata-<account>/`: Steam Cloud's copy,
   `Steam/userdata/<account>/1203620`, for each Steam account on the PC.
+  Once the game's own saves are copied, a Steam Cloud copy that can't be
+  copied (e.g. another account's, or a file Steam holds open while it
+  syncs) is left out instead of failing the backup, and listed with the
+  reason in the backup's `skipped.txt` and the log.
 
 To restore, quit the game and Steam, and copy a folder's contents back.
 
@@ -181,7 +187,8 @@ program until it restarts.
 ```
 --game-dir <DIR>     the Enshrouded folder, with enshrouded.exe (default: found through Steam)
 --listen <ADDR>      address and port to serve on (default: 0.0.0.0:8787)
---config-dir <DIR>   where the PIN and sessions are kept, and on Windows the log
+--config-dir <DIR>   where the PIN and sessions are kept, and on Windows the log;
+                     given, it holds the save backups too
                      (default: %APPDATA%\modremote or ~/.config/modremote)
 --no-browser         don't open the PIN setup page on start
 --reset-pin          forget the PIN and log out every device, then exit

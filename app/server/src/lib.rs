@@ -25,6 +25,8 @@ pub struct Options {
     pub listen: SocketAddr,
     /// Where the PIN and sessions are kept.
     pub config_dir: PathBuf,
+    /// Where the save games are backed up to.
+    pub save_backups_dir: PathBuf,
     /// Open the setup page in a browser when no PIN is set yet.
     pub open_browser: bool,
 }
@@ -34,6 +36,16 @@ pub fn default_config_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("modremote")
+}
+
+/// The folder save games are backed up to by default. Backups can be large,
+/// so on Windows they go in the local app data, which a roaming profile
+/// doesn't sync, not next to the settings. Not in its `modremote` folder,
+/// which holds the program and which uninstall.ps1 deletes.
+pub fn default_save_backups_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("modremote-save-backups")
 }
 
 pub fn config_file(config_dir: &std::path::Path) -> PathBuf {
@@ -85,7 +97,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         eml_pin,
         download: eml::curl,
         saves,
-        save_backups_dir: opts.config_dir.join("save-backups"),
+        save_backups_dir: opts.save_backups_dir,
     });
 
     let listener = tokio::net::TcpListener::bind(opts.listen)
