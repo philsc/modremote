@@ -44,6 +44,8 @@ pub struct AppState {
     pub assets: &'static [Asset],
     /// The address phones reach the server at, shown on the PC.
     pub lan_url: Option<String>,
+    /// The page's address on the PC itself, where the PIN is set.
+    pub local_url: String,
     /// Whether the game is running. Tests replace the real check.
     pub game_running: fn() -> bool,
     /// Held while mods or EML are changed, so that changes don't
@@ -377,6 +379,7 @@ async fn session(
         needs_setup: state.auth.needs_setup(),
         setup_allowed: local,
         lan_url: if local { state.lan_url.clone() } else { None },
+        local_url: Some(state.local_url.clone()),
     })
 }
 
@@ -784,6 +787,7 @@ mod tests {
             auth: Auth::load(tmp.path().join("config.json")).unwrap(),
             assets: ASSETS,
             lan_url: Some("http://192.168.1.2:8787".into()),
+            local_url: "http://localhost:8787/".into(),
             game_running: running,
             changes: Default::default(),
             eml: Default::default(),
@@ -1578,6 +1582,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let s: Session = serde_json::from_str(&body).unwrap();
         assert!(!s.setup_allowed && s.lan_url.is_none());
+        // A phone through the proxy opened the page without the server's
+        // port, so it is told the PC's own address by the server.
+        assert_eq!(s.local_url.as_deref(), Some("http://localhost:8787/"));
 
         // And wrong PINs through it count toward the lockout.
         h.log_in().await;

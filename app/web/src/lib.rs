@@ -99,7 +99,7 @@ fn App() -> impl IntoView {
         Some(s) if s.needs_setup && s.setup_allowed => {
             view! { <Setup lan_url=s.lan_url /> }.into_any()
         }
-        Some(s) if s.needs_setup => view! { <NeedsSetup /> }.into_any(),
+        Some(s) if s.needs_setup => view! { <NeedsSetup local_url=s.local_url /> }.into_any(),
         Some(_) => view! { <Login /> }.into_any(),
     };
 
@@ -192,7 +192,9 @@ fn Setup(lan_url: Option<String>) -> impl IntoView {
 /// tick is skipped while the last check is still under way, so a server
 /// that hangs doesn't pile up requests.
 #[component]
-fn NeedsSetup() -> impl IntoView {
+fn NeedsSetup(local_url: Option<String>) -> impl IntoView {
+    // From an older server without it, guess from the page's own port.
+    let local_url = local_url.unwrap_or_else(self::local_url);
     let ctx = expect_context::<Ctx>();
     let checking = StoredValue::new(false);
     let poll = set_interval_with_handle(
@@ -219,7 +221,7 @@ fn NeedsSetup() -> impl IntoView {
             <h2>"Set a PIN first"</h2>
             <p>
                 "No PIN is set yet. On the gaming PC, open "
-                <code>{local_url()}</code>
+                <code>{local_url}</code>
                 " to choose one. This page moves on to the login once it's set."
             </p>
         </section>
@@ -673,7 +675,8 @@ fn stale_reason(f: Failure) -> String {
     }
 }
 
-/// The page's address on the PC itself, with the port it was opened on.
+/// The page's address on the PC itself, guessed from the port it was opened
+/// on, for a server that doesn't send it.
 fn local_url() -> String {
     let port = window().location().port().unwrap_or_default();
     if port.is_empty() {

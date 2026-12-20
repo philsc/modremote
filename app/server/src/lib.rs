@@ -87,6 +87,14 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
             .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
             .map(|ip| format!("http://{}:{}", ip, opts.listen.port())),
     };
+    // With the server listening on a single address, a browser on the PC
+    // has to use that one too; it then counts as the PC, since it connects
+    // from that address (see routes::is_local).
+    let local_url = if listen_ip.is_unspecified() || listen_ip.is_loopback() {
+        format!("http://localhost:{}/", opts.listen.port())
+    } else {
+        format!("http://{}/", opts.listen)
+    };
     let eml_pin = eml::pinned();
     if eml_pin.url != eml::URL {
         log::info(format!("downloading EML from {}", eml_pin.url));
@@ -97,6 +105,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         auth,
         assets,
         lan_url: lan_url.clone(),
+        local_url: local_url.clone(),
         game_running: game::running,
         changes: Default::default(),
         eml: Default::default(),
@@ -115,14 +124,6 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
                 opts.listen
             )
         })?;
-    // With the server listening on a single address, a browser on the PC
-    // has to use that one too; it then counts as the PC, since it connects
-    // from that address (see routes::is_local).
-    let local_url = if listen_ip.is_unspecified() || listen_ip.is_loopback() {
-        format!("http://localhost:{}/", opts.listen.port())
-    } else {
-        format!("http://{}/", opts.listen)
-    };
     log::info(format!("listening on {}", opts.listen));
     if let Some(url) = &lan_url {
         log::info(format!("on your phone, open {url}"));
