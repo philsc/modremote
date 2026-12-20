@@ -119,7 +119,9 @@ name, or one that carries `X-Forwarded-For` or `Forwarded`, never counts as
 the PC's, so phones coming
 through the proxy can't set the PIN and their wrong PINs count toward the
 wait. A browser on the PC that opens `http://localhost:8787` directly still
-counts as the PC.
+counts as the PC; with `--proxied-as` it has to be `localhost`, not
+`127.0.0.1`, so that a proxy that rewrites `Host` to its upstream address
+can't pass phones off as the PC either.
 
 The proxy has to pass on the name it was asked for in `Host`. Caddy's
 `reverse_proxy` does that and sets `X-Forwarded-For` as it is. nginx needs

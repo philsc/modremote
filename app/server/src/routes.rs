@@ -348,6 +348,12 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
 /// the headers cover a proxy that passes on a different name. A proxy has
 /// to set the header itself rather than pass on a client's, as Caddy does;
 /// a client that sends one directly only gives up being local.
+///
+/// With `--proxied-as` set, a loopback request also has to be for
+/// `localhost`, the name the server prints and shows for the PC. A proxy
+/// that rewrites `Host` to its upstream address and sets no forwarding
+/// header (nginx's `proxy_pass http://127.0.0.1:8787;` on its own) then
+/// still can't pass its clients off as the PC.
 fn is_local(peer: Peer, headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>) -> bool {
     if headers.contains_key("x-forwarded-for")
         || headers.contains_key(header::FORWARDED)
@@ -356,7 +362,12 @@ fn is_local(peer: Peer, headers: &HeaderMap, uri: &Uri, proxied_as: Option<&str>
         return false;
     }
     let remote = peer.remote.ip().to_canonical();
-    remote.is_loopback() || remote == peer.local.ip().to_canonical()
+    if remote.is_loopback() {
+        return proxied_as.is_none()
+            || request_host(headers, uri)
+                .is_some_and(|h| h.host().eq_ignore_ascii_case("localhost"));
+    }
+    remote == peer.local.ip().to_canonical()
 }
 
 /// Whether the request is for the `--proxied-as` name, with any port.
@@ -393,10 +404,12 @@ async fn setup(
     if !is_local(peer, &headers, &uri, state.proxied_as.as_deref()) {
         return Err(AppError::new(
             StatusCode::FORBIDDEN,
-            "the PIN can only be set from a browser on the PC that runs the server",
+            format!(
+                "the PIN can only be set from a browser on the PC that runs the server, at {}",
+                state.local_url
+            ),
         ));
     }
-    let secure = for_proxied_name(&headers, &uri, state.proxied_as.as_deref());
     if !valid_pin(&req.pin) {
         return Err(AppError::new(
             StatusCode::BAD_REQUEST,
@@ -404,9 +417,11 @@ async fn setup(
         ));
     }
     match state.auth.set_pin(&req.pin) {
+        // Not Secure: a request for the proxied name is never local, so
+        // it was refused above.
         Ok(token) => Ok((
             StatusCode::NO_CONTENT,
-            with_cookie(&token, COOKIE_MAX_AGE, secure),
+            with_cookie(&token, COOKIE_MAX_AGE, false),
         )),
         Err(SetupError::PinSet) => Err(AppError::new(StatusCode::CONFLICT, "a PIN is already set")),
         Err(SetupError::Other(e)) => Err(e.into()),
@@ -1552,6 +1567,61 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{host}: {body}");
         }
         assert!(h.state.auth.needs_setup());
+    }
+
+    /// With --proxied-as, loopback counts as the PC only for `localhost`:
+    /// a proxy that rewrites Host to its upstream address and sets no
+    /// X-Forwarded-For (nginx's default) can't pass phones off as the PC.
+    #[tokio::test]
+    async fn behind_a_proxy_loopback_is_the_pc_only_as_localhost() {
+        let h = harness(|| false);
+        for host in ["127.0.0.1:8787", "[::1]:8787", "127.0.0.1"] {
+            let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (status, _, body) = h.send(LOCAL, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}: {body}");
+            assert!(body.contains("http://localhost:8787/"), "{body}");
+
+            let mut req = Request::get("/api/session").body(Body::empty()).unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(host));
+            let (_, _, body) = h.send(LOCAL, req).await;
+            let s: Session = serde_json::from_str(&body).unwrap();
+            assert!(!s.setup_allowed && s.lan_url.is_none(), "{host}");
+        }
+        assert!(h.state.auth.needs_setup());
+
+        // Wrong PINs through such a proxy count toward the wait.
+        h.log_in().await;
+        for _ in 0..10 {
+            let mut req = json_post("/api/login", r#"{"pin":"0000"}"#);
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
+            h.send(LOCAL, req).await;
+        }
+        let mut req = json_post("/api/login", r#"{"pin":"1234"}"#);
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+        // The PC's own browser, as localhost in any case, still gets in.
+        let mut req = json_post("/api/login", r#"{"pin":"1234"}"#);
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("LocalHost:8787"));
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn without_proxied_as_loopback_by_address_is_the_pc() {
+        let h = harness_proxied_as(|| false, None);
+        let mut req = json_post("/api/setup", r#"{"pin":"1234"}"#);
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
+        let (status, _, body) = h.send(LOCAL, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
 
     #[tokio::test]
