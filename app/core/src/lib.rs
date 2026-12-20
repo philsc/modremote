@@ -54,6 +54,11 @@ pub struct Session {
     /// The address phones on the home network reach the server at, for
     /// requests from the PC itself.
     pub lan_url: Option<String>,
+    /// The page's address on the PC itself, where the PIN is set, e.g.
+    /// `http://localhost:8787/`. Another device can't work it out from its
+    /// own address, which behind `--proxied-as` has no port.
+    #[serde(default)]
+    pub local_url: Option<String>,
 }
 
 /// The state of the game and its mod loader.

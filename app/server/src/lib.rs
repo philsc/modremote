@@ -29,6 +29,8 @@ pub struct Options {
     pub save_backups_dir: PathBuf,
     /// Open the setup page in a browser when no PIN is set yet.
     pub open_browser: bool,
+    /// The name a reverse proxy on this PC serves the page under over HTTPS.
+    pub proxied_as: Option<String>,
 }
 
 /// The folder settings are kept in by default.
@@ -50,6 +52,13 @@ pub fn default_save_backups_dir() -> PathBuf {
 
 pub fn config_file(config_dir: &std::path::Path) -> PathBuf {
     config_dir.join("config.json")
+}
+
+/// Whether a browser opening `localhost` reaches a server listening on `ip`.
+fn listens_on_localhost(ip: std::net::IpAddr) -> bool {
+    ip.is_unspecified()
+        || ip == std::net::Ipv4Addr::LOCALHOST
+        || ip == std::net::Ipv6Addr::LOCALHOST
 }
 
 pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
@@ -78,9 +87,32 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     let needs_setup = auth.needs_setup();
     // Only an address the server listens on is any use to the phone.
     let listen_ip = opts.listen.ip();
-    let lan_url = lan_ip()
-        .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
-        .map(|ip| format!("http://{}:{}", ip, opts.listen.port()));
+    // Behind a proxy only http://localhost counts as the PC (see
+    // routes::is_local), so the server has to be reachable there: on an
+    // address localhost resolves to (not, say, 127.0.0.2), or on all of
+    // them.
+    if opts.proxied_as.is_some() && !listens_on_localhost(listen_ip) {
+        anyhow::bail!(
+            "--proxied-as needs --listen on 127.0.0.1, [::1] or 0.0.0.0, e.g. 127.0.0.1:{}, \
+             so that the PIN can be set at http://localhost on this PC",
+            opts.listen.port()
+        );
+    }
+    // Behind a proxy, the phone opens the proxy's name.
+    let lan_url = match &opts.proxied_as {
+        Some(name) => Some(format!("https://{name}/")),
+        None => lan_ip()
+            .filter(|ip| listen_ip.is_unspecified() || *ip == listen_ip)
+            .map(|ip| format!("http://{}:{}", ip, opts.listen.port())),
+    };
+    // With the server listening on a single address, a browser on the PC
+    // has to use that one too; it then counts as the PC, since it connects
+    // from that address (see routes::is_local).
+    let local_url = if listen_ip.is_unspecified() || listen_ip.is_loopback() {
+        format!("http://localhost:{}/", opts.listen.port())
+    } else {
+        format!("http://{}/", opts.listen)
+    };
     let eml_pin = eml::pinned();
     if eml_pin.url != eml::URL {
         log::info(format!("downloading EML from {}", eml_pin.url));
@@ -91,11 +123,13 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         auth,
         assets,
         lan_url: lan_url.clone(),
+        local_url: local_url.clone(),
         game_running: game::running,
         changes: Default::default(),
         eml: Default::default(),
         eml_pin,
         download: eml::curl,
+        proxied_as: opts.proxied_as,
         saves,
         save_backups_dir: opts.save_backups_dir,
     });
@@ -108,14 +142,6 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
                 opts.listen
             )
         })?;
-    // With the server listening on a single address, a browser on the PC
-    // has to use that one too; it then counts as the PC, since it connects
-    // from that address (see routes::is_local).
-    let local_url = if listen_ip.is_unspecified() || listen_ip.is_loopback() {
-        format!("http://localhost:{}/", opts.listen.port())
-    } else {
-        format!("http://{}/", opts.listen)
-    };
     log::info(format!("listening on {}", opts.listen));
     if let Some(url) = &lan_url {
         log::info(format!("on your phone, open {url}"));
@@ -163,5 +189,20 @@ fn open_browser(url: &str) {
         .spawn();
     if let Err(e) = result {
         log::info(format!("couldn't open a browser: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localhost_reaches_only_its_own_addresses() {
+        for ok in ["127.0.0.1", "::1", "0.0.0.0", "::"] {
+            assert!(listens_on_localhost(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in ["127.0.0.2", "192.168.1.2", "fe80::1"] {
+            assert!(!listens_on_localhost(bad.parse().unwrap()), "{bad}");
+        }
     }
 }

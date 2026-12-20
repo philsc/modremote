@@ -100,6 +100,47 @@ Anyone on your Wi-Fi can reach the page, so it asks for a PIN.
 
 Don't forward the port to the internet: the page uses plain HTTP.
 
+### Behind a reverse proxy
+
+To serve the page over HTTPS under a name, run a reverse proxy such as
+Caddy on the PC, have the program listen on the loopback alone, and tell it
+the name:
+
+```
+modremote --listen 127.0.0.1:8787 --proxied-as modremote.example.home
+```
+
+Requests for that name are then let through, but changes only from
+`https://modremote.example.home`. Give just the name, without a scheme,
+port or path; `localhost` and addresses are refused. The proxy has to serve
+HTTPS on the default port, 443: phones are told to open
+`https://modremote.example.home/`, without a port. A request for that
+name, or one that carries `X-Forwarded-For`, `Forwarded` or another header
+only proxies set (`X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`),
+never counts as the PC's, so phones coming
+through the proxy can't set the PIN and their wrong PINs count toward the
+wait. A browser on the PC that opens `http://localhost:8787` directly still
+counts as the PC. With `--proxied-as`, nothing else does: not
+`127.0.0.1`, and not the PC's LAN address, so that a proxy that rewrites
+`Host` to its upstream address can't pass phones off as the PC either. A
+`--listen` address other than `127.0.0.1`, `[::1]` or `0.0.0.0` is refused
+with `--proxied-as`, as it would leave no `localhost` to set the PIN at.
+
+The proxy has to pass on the name it was asked for in `Host`. Caddy's
+`reverse_proxy` does that and sets `X-Forwarded-For` as it is. nginx needs
+both set in the `location`:
+
+```
+proxy_pass http://127.0.0.1:8787;
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Point the proxy at `127.0.0.1` (or `[::1]`), never at `localhost`. A proxy
+whose upstream is `localhost` and that sets none of those headers, such as
+nginx with only `proxy_pass http://localhost:8787;`, sends what the PC's
+own browser sends, so the program can't tell its phones from the PC.
+
 ## Install on Windows
 
 1. Copy `modremote.exe`, `install.ps1` and `uninstall.ps1` to the PC,
@@ -192,6 +233,8 @@ program until it restarts.
                      given, it holds the save backups too
                      (default: %APPDATA%\modremote or ~/.config/modremote)
 --no-browser         don't open the PIN setup page on start
+--proxied-as <NAME>  the name a reverse proxy on this PC serves the page under
+                     over HTTPS on port 443 (see "Behind a reverse proxy")
 --reset-pin          forget the PIN and log out every device, then exit
 ```
 
