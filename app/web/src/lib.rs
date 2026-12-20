@@ -372,6 +372,12 @@ fn Manager() -> impl IntoView {
     let no_game = move || status.get().is_some_and(|s| s.game_dir.is_none());
     // Until the first status arrives, it isn't known whether the game runs.
     let locked = move || busy.get() || status.get().is_none() || running() || no_game();
+    // The saves are found without the game's folder, so backing them up
+    // doesn't need one.
+    let saves_locked = move || busy.get() || status.get().is_none() || running();
+    // Where the server puts save backups. The button is locked until the
+    // status, and with it this, is known.
+    let backups_dir = move || status.get().map(|s| s.save_backups_dir).unwrap_or_default();
 
     // Runs a change, then shows the mods as they are now.
     let change = move |fut: Action| {
@@ -449,7 +455,29 @@ fn Manager() -> impl IntoView {
                 </label>
                 <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
             </section>
+        </Show>
 
+        <section class="saves">
+            <button
+                on:click=move |_| {
+                    let dir = backups_dir();
+                    change(Box::pin(api::back_up_saves(dir)))
+                }
+                prop:disabled=saves_locked
+            >
+                "Back up save games"
+            </button>
+            <p class="muted">
+                {move || {
+                    format!(
+                        "Copies the save games into a new folder on the PC, in {}, which is also done before EML is installed. Old backups are kept until you delete them.",
+                        backups_dir(),
+                    )
+                }}
+            </p>
+        </section>
+
+        <Show when=move || !no_game()>
             {move || match mods.get() {
                 None => view! { <p class="muted">"Loading…"</p> }.into_any(),
                 Some(list) if list.is_empty() => view! {

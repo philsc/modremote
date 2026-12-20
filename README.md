@@ -39,6 +39,38 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
 - If EML is installed as `dinput8.dll`, which EML's docs suggest when
   `dbghelp.dll` gives trouble or another tool uses it, it's left alone, and so
   is any `dbghelp.dll` next to it.
+- The save games are backed up first (see below). If that fails, EML isn't
+  installed.
+
+### Backing up save games
+
+Before EML is installed, and whenever you press **Back up save games**, the
+save games are copied into a new folder,
+`saves-<UTC time>/` in `%LOCALAPPDATA%\modremote-save-backups` (on Linux,
+`~/.local/share/modremote-save-backups`), or in `save-backups` in the
+`--config-dir` folder if one is given. That folder survives uninstalling
+the game, which deletes the game's folder, and uninstalling Mod Remote, and
+a roaming Windows profile doesn't sync it. Nothing deletes old
+backups, so delete them once you don't need them. It's refused while
+Enshrouded runs, since the game could be writing its saves.
+
+Every one of these that exists is copied:
+
+- `saved-games/`: the game's own `<user>\Saved Games\Enshrouded`, both
+  where Windows says the Saved Games folder is (e.g. moved into OneDrive)
+  and in the usual place (as `saved-games-2/` if both exist), or on Linux
+  the same folder in Proton's prefix,
+  `steamapps/compatdata/1203620/pfx/drive_c/users/steamuser/Saved Games/Enshrouded`
+  in the library the game is in.
+- `steam-userdata-<account>/`: Steam Cloud's copy,
+  `Steam/userdata/<account>/1203620`, for each Steam account on the PC.
+  Once the game's own saves are copied, a Steam Cloud copy that can't be
+  copied (e.g. another account's, or a file Steam holds open while it
+  syncs) is left out instead of failing the backup, and listed with the
+  reason in the backup's `skipped.txt` and the log. The page names the
+  copies left out.
+
+To restore, quit the game and Steam, and copy a folder's contents back.
 
 ## Security
 
@@ -156,7 +188,8 @@ program until it restarts.
 ```
 --game-dir <DIR>     the Enshrouded folder, with enshrouded.exe (default: found through Steam)
 --listen <ADDR>      address and port to serve on (default: 0.0.0.0:8787)
---config-dir <DIR>   where the PIN and sessions are kept, and on Windows the log
+--config-dir <DIR>   where the PIN and sessions are kept, and on Windows the log;
+                     given, it holds the save backups too
                      (default: %APPDATA%\modremote or ~/.config/modremote)
 --no-browser         don't open the PIN setup page on start
 --reset-pin          forget the PIN and log out every device, then exit
