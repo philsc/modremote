@@ -61,8 +61,9 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   their layout, also inside a folder named after the mod. A zip with just
   an `.asi` file goes into `<game>/Scripts/`, with the files and folders next
   to it. DLLs, programs and READMEs next to it, e.g. a copy of the ASI
-  loader, and the loader's own `global.ini`, are left out, and the page
-  names what was. A zip with an `.asi` file next to a `Scripts` or `plugins`
+  loader, the loader's own `global.ini`, and `.asi` files in the folders
+  next to it, which may be other variants of the mod, are left out, and the
+  page names what was. A zip with an `.asi` file next to a `Scripts` or `plugins`
   folder, made to be extracted into the game's folder, is refused.
 - **Never overwrites** a file that isn't the mod's own: the upload is
   refused instead. A settings file named after the mod's `.asi` file, e.g.
@@ -78,7 +79,9 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   `<game>/mods-backup/asi-<name>-<time>/`. A settings file (`.ini`, `.cfg`,
   `.json` and the like) you changed since it was installed is kept, and so
   is every settings file of a mod you installed by hand; the new version's
-  copy, if it has one, isn't installed then.
+  copy, if it has one, isn't installed then. If the new version's `.asi`
+  file goes into another folder, the kept settings files named after it
+  move there too.
 
 ### Installing the Ultimate ASI Loader
 

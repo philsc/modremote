@@ -93,6 +93,11 @@ impl AsiMod {
             Some("its .asi file is missing".to_owned())
         } else if self.plugins.iter().any(|(_, on)| !on) && self.enabled() {
             Some("only some of its .asi files are on; turn it off and on again".to_owned())
+        } else if let Some((rel, _)) = self.plugins.iter().find(|(p, _)| is_too_deep(p)) {
+            Some(format!(
+                "{} is too deep in the folders for the ASI loader to find",
+                shown(rel)
+            ))
         } else {
             None
         };
@@ -130,6 +135,17 @@ fn off(path: &Path) -> PathBuf {
 
 fn file_name(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// The folder `rel` is in, `""` for the game's own.
+fn folder_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Whether the `.asi` file `rel` is below the direct subfolders of
+/// `scripts` and `plugins`, where the loader doesn't look.
+fn is_too_deep(rel: &str) -> bool {
+    rel.matches('/').count() > 2
 }
 
 fn is_plugin(rel: &str) -> bool {
@@ -448,8 +464,9 @@ fn goes_with_plugin(name: &str) -> bool {
 /// Where the files of the zip extracted into `staging` go. The `scripts`
 /// and `plugins` folders in it keep their layout, at any depth, e.g. in a
 /// folder named after the mod. Without them, the `.asi` file nearest the
-/// top goes into `Scripts`, with the files and folders next to it. The rest
-/// is left out. A zip with an `.asi` file next to such a folder is refused:
+/// top goes into `Scripts`, with the files and folders next to it, but not
+/// `.asi` files in those folders: they may be alternatives to it, and the
+/// loader would load them too. The rest is left out. A zip with an `.asi` file next to such a folder is refused:
 /// it's made for the game's own folder, where uploads don't put files.
 fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let all = walk(staging)?;
@@ -511,7 +528,11 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             let Some(rest) = parts.strip_prefix(base) else {
                 continue;
             };
-            if rest.len() == 1 && !goes_with_plugin(&rest[0]) {
+            let goes = match rest {
+                [name] => goes_with_plugin(name),
+                _ => !is_plugin(&rest.join("/")),
+            };
+            if !goes {
                 continue;
             }
             placed.push((parts, join(&folder, &rest.join("/"))));
@@ -541,10 +562,82 @@ fn sha256_hex(path: &Path) -> Result<String> {
     Ok(crate::eml::hex(&crate::eml::sha256_of(path)?))
 }
 
+/// A settings file of an old copy that goes along to the new copy's folder.
+struct Carried {
+    /// Where it is and where it goes, as paths in the game's folder.
+    from: String,
+    to: String,
+    /// The hash it was recorded with. Empty if it wasn't, which no file's
+    /// hash equals, so that updates always see it as changed.
+    sha256: String,
+}
+
+/// The settings files in use by the old copies `old` that the new one,
+/// whose files go to `new`, would no longer read, because its `.asi` file of
+/// the same name goes into another folder. Only files named after the
+/// `.asi` file and next to it, that were changed since they were installed
+/// or that no upload installed.
+fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Carried>> {
+    let old_files: Vec<String> = old.iter().flat_map(|m| m.files()).collect();
+    let recorded: HashMap<String, &str> = old
+        .iter()
+        .flat_map(|m| m.record.iter().flat_map(|r| &r.files))
+        .map(|f| (f.path.to_ascii_lowercase(), f.sha256.as_str()))
+        .collect();
+    let mut carried: Vec<Carried> = Vec::new();
+    for plugin in new.iter().filter(|rel| is_plugin(rel)) {
+        let stem_lower = stem(plugin).to_lowercase();
+        let same_name = |rel: &str| is_plugin(rel) && stem(rel).to_lowercase() == stem_lower;
+        let old_folders: Vec<&str> = old_files
+            .iter()
+            .filter(|rel| same_name(rel))
+            .map(|rel| folder_of(rel))
+            .collect();
+        let to = folder_of(plugin);
+        if old_folders.iter().any(|f| f.eq_ignore_ascii_case(to)) {
+            continue;
+        }
+        let stems = HashSet::from([stem_lower.clone()]);
+        for folder in old_folders {
+            let stays = new
+                .iter()
+                .any(|rel| same_name(rel) && folder_of(rel).eq_ignore_ascii_case(folder));
+            let dir = path_in(&game.root, folder);
+            if stays || !dir.is_dir() {
+                continue;
+            }
+            for name in files_in(&dir)? {
+                let (from, to) = (join(folder, &name), join(to, &name));
+                if !is_settings_of(&name, &stems)
+                    || new.iter().any(|rel| rel.eq_ignore_ascii_case(&from))
+                    || carried.iter().any(|c| {
+                        c.from.eq_ignore_ascii_case(&from) || c.to.eq_ignore_ascii_case(&to)
+                    })
+                {
+                    continue;
+                }
+                let hash = recorded.get(&from.to_ascii_lowercase());
+                if let Some(hash) = hash
+                    && sha256_hex(&path_in(&game.root, &from))? == **hash
+                {
+                    continue;
+                }
+                carried.push(Carried {
+                    from,
+                    to,
+                    sha256: hash.map(|h| (*h).to_owned()).unwrap_or_default(),
+                });
+            }
+        }
+    }
+    Ok(carried)
+}
+
 /// Installs the ASI mod in the zip extracted into `staging`. An ASI mod
 /// with any of the same `.asi` files' names is refused unless `replace`,
 /// in which case its files are moved to `mods-backup/`, except settings
-/// changed since they were installed, which stay, and the new one is
+/// changed since they were installed, which stay, or go along if the `.asi`
+/// file they're named after is in another folder now, and the new one is
 /// disabled if the old one was. A file that's already there and isn't the
 /// old mod's is never overwritten: a settings file named after one of the
 /// `.asi` files stays and becomes the mod's, and any other is refused.
@@ -597,8 +690,20 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         .map(|f| (f.path.to_ascii_lowercase(), f.sha256.as_str()))
         .collect();
     let mut old_files: Vec<String> = old.iter().flat_map(|m| m.files()).collect();
+    let new_files: Vec<&str> = layout.files.iter().map(|(_, rel)| rel.as_str()).collect();
+    let mut carried = carried_settings(game, &old, &new_files)?;
+    // Not another mod's.
+    carried.retain(|c| !matches!(owners.get(&c.from.to_ascii_lowercase()), Some((_, false))));
+    let is_carried_to = |rel: &str| carried.iter().any(|c| c.to.eq_ignore_ascii_case(rel));
+    let mut targets = new_files.clone();
+    for c in &carried {
+        old_files.push(c.from.clone());
+        if !new_files.iter().any(|rel| rel.eq_ignore_ascii_case(&c.to)) {
+            targets.push(&c.to);
+        }
+    }
     let mut kept = Vec::new();
-    for (_, rel) in &layout.files {
+    for rel in targets {
         let dest = path_in(&game.root, rel);
         let there = dest.exists() || (is_plugin(rel) && off(&dest).exists());
         if !there {
@@ -616,12 +721,12 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
                 )));
             }
             Some((_, true)) => {}
-            None if by_hand => old_files.push(rel.clone()),
+            None if by_hand => old_files.push(rel.to_owned()),
             // The mod wrote it itself when it ran, or it's left from a copy
             // installed by hand. It's kept below.
             None if dest.is_file() && is_settings_of(rel, &stems) => {
                 if !old.is_empty() {
-                    old_files.push(rel.clone());
+                    old_files.push(rel.to_owned());
                 }
             }
             None => {
@@ -630,13 +735,14 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
                 )));
             }
         }
-        if is_settings(rel) && dest.is_file() {
+        // The settings the old copy used take the place of any there.
+        if is_settings(rel) && dest.is_file() && !is_carried_to(rel) {
             let changed = match recorded.get(&rel.to_ascii_lowercase()) {
                 Some(hash) => sha256_hex(&dest)? != *hash,
                 None => true,
             };
             if changed {
-                kept.push(rel.clone());
+                kept.push(rel.to_owned());
             }
         }
     }
@@ -654,7 +760,11 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         .flat_map(|m| m.record.iter().flat_map(|r| &r.files))
     {
         let path = path_in(&game.root, &f.path);
+        let goes_along = carried
+            .iter()
+            .any(|c| c.from.eq_ignore_ascii_case(&f.path) || c.to.eq_ignore_ascii_case(&f.path));
         if is_settings(&f.path)
+            && !goes_along
             && !record
                 .files
                 .iter()
@@ -664,6 +774,14 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         {
             kept.push(f.path.clone());
             record.files.push(f.clone());
+        }
+    }
+    for c in &carried {
+        if !new_files.iter().any(|rel| rel.eq_ignore_ascii_case(&c.to)) {
+            record.files.push(RecordedFile {
+                path: c.to.clone(),
+                sha256: c.sha256.clone(),
+            });
         }
     }
     let is_kept = |rel: &str| kept.iter().any(|k| k.eq_ignore_ascii_case(rel));
@@ -699,6 +817,14 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
                     }
                 }
             }
+            for c in &carried {
+                let from = path_in(&backup, &c.from);
+                let to = path_in(&game.root, &c.to);
+                create_parent(&to)?;
+                undo.placed.push(to.clone());
+                fs::copy(&from, &to)
+                    .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+            }
         }
         for m in &old {
             if let Some(r) = &m.record {
@@ -707,7 +833,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             }
         }
         for (src, rel) in &layout.files {
-            if is_kept(rel) {
+            if is_kept(rel) || is_carried_to(rel) {
                 continue;
             }
             let mut dest = path_in(&game.root, rel);
@@ -724,6 +850,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
     if let Err(e) = step {
         return Err(InstallError::Other(undo.run(game, e)));
     }
+    kept.extend(carried.into_iter().map(|c| c.to));
     Ok(InstallResult {
         installed: vec![name],
         replaced: old.iter().map(|m| m.name.clone()).collect(),
@@ -1110,6 +1237,124 @@ mod tests {
         upload(&game, &[("Scripts/ExampleMod.asi", "MZ v4")], true).unwrap();
         delete(&game, "examplemod").unwrap();
         assert!(!exists(&game, "Scripts/ExampleMod.ini"));
+    }
+
+    #[test]
+    fn settings_go_along_from_the_games_own_folder() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join("Mod.asi"), "MZ by hand").unwrap();
+        fs::write(game.root.join("Mod.ini"), "speed=9").unwrap();
+        fs::write(game.root.join("Other.ini"), "other").unwrap();
+        // Not in use: the .asi file was next to the other one.
+        fs::create_dir_all(game.root.join("Scripts")).unwrap();
+        fs::write(game.root.join("Scripts/Mod.ini"), "speed=5").unwrap();
+
+        let r = upload(&game, &[("Mod.asi", "MZ v2"), ("Mod.ini", "speed=1")], true).unwrap();
+        assert_eq!(r.kept_settings, ["Scripts/Mod.ini"]);
+        assert_eq!(read(&game, "Scripts/Mod.asi"), "MZ v2");
+        assert_eq!(read(&game, "Scripts/Mod.ini"), "speed=9");
+        assert!(!exists(&game, "Mod.asi"));
+        assert!(!exists(&game, "Mod.ini"));
+        assert_eq!(read(&game, "Other.ini"), "other");
+        let backup = fs::read_dir(game.backup_dir()).unwrap().next().unwrap();
+        let backup = backup.unwrap().path();
+        let backed_up = |rel: &str| fs::read_to_string(path_in(&backup, rel)).unwrap();
+        assert_eq!(backed_up("Mod.ini"), "speed=9");
+        assert_eq!(backed_up("Scripts/Mod.ini"), "speed=5");
+        delete(&game, "mod").unwrap();
+        assert!(!exists(&game, "Scripts/Mod.ini"));
+    }
+
+    #[test]
+    fn changed_settings_go_along_to_another_folder() {
+        for in_v2 in [true, false] {
+            let (_tmp, game) = game();
+            let v1 = &[
+                ("plugins/Mod.asi", "MZ v1"),
+                ("plugins/Mod.ini", "speed=1"),
+                ("plugins/Mod.json", "{}"),
+            ];
+            upload(&game, v1, false).unwrap();
+            fs::write(game.root.join("plugins/Mod.ini"), "speed=9").unwrap();
+
+            let mut v2 = vec![("Mod.asi", "MZ v2"), ("Mod.json", "{2}")];
+            if in_v2 {
+                v2.push(("Mod.ini", "speed=1"));
+            }
+            let r = upload(&game, &v2, true).unwrap();
+            assert_eq!(r.kept_settings, ["Scripts/Mod.ini"]);
+            assert_eq!(read(&game, "Scripts/Mod.ini"), "speed=9");
+            assert!(!exists(&game, "plugins/Mod.ini"));
+            // Unchanged, so it's the new version's.
+            assert_eq!(read(&game, "Scripts/Mod.json"), "{2}");
+
+            // The next update still sees that they were changed.
+            let v3 = &[("Mod.asi", "MZ v3"), ("Mod.ini", "speed=1")];
+            let r = upload(&game, v3, true).unwrap();
+            assert_eq!(r.kept_settings, ["Scripts/Mod.ini"]);
+            assert_eq!(read(&game, "Scripts/Mod.ini"), "speed=9");
+            delete(&game, "mod").unwrap();
+            assert!(!exists(&game, "Scripts/Mod.ini"));
+        }
+    }
+
+    #[test]
+    fn settings_that_went_along_are_the_mods() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join("Mod.asi"), "MZ by hand").unwrap();
+        fs::write(game.root.join("Mod.ini"), "speed=9").unwrap();
+        let r = upload(&game, &[("Mod.asi", "MZ v2")], true).unwrap();
+        assert_eq!(r.kept_settings, ["Scripts/Mod.ini"]);
+        // Updates keep them.
+        let v3 = &[("Mod.asi", "MZ v3"), ("Mod.ini", "speed=1")];
+        for files in [&v3[..1], &v3[..]] {
+            let r = upload(&game, files, true).unwrap();
+            assert_eq!(r.kept_settings, ["Scripts/Mod.ini"]);
+            assert_eq!(read(&game, "Scripts/Mod.ini"), "speed=9");
+        }
+        delete(&game, "mod").unwrap();
+        assert!(!exists(&game, "Scripts/Mod.ini"));
+    }
+
+    #[test]
+    fn settings_dont_go_along_over_another_mods() {
+        let (_tmp, game) = game();
+        let other = &[("Scripts/Other.asi", "MZ"), ("Scripts/Mod.ini", "theirs")];
+        upload(&game, other, false).unwrap();
+        fs::write(game.root.join("Mod.asi"), "MZ by hand").unwrap();
+        fs::write(game.root.join("Mod.ini"), "speed=9").unwrap();
+        let e = invalid(upload(&game, &[("Mod.asi", "MZ v2")], true));
+        assert!(e.contains("part of the ASI mod Other"), "{e}");
+        assert_eq!(read(&game, "Mod.asi"), "MZ by hand");
+        assert_eq!(read(&game, "Mod.ini"), "speed=9");
+        assert_eq!(read(&game, "Scripts/Mod.ini"), "theirs");
+    }
+
+    #[test]
+    fn leaves_out_asi_files_in_folders_next_to_a_bare_one() {
+        let (_tmp, game) = game();
+        let files = &[
+            ("Mod.asi", "MZ"),
+            ("Mod/data.bin", "data"),
+            ("Optional/Mod.asi", "MZ variant"),
+            ("Extra/Other.asi", "MZ other"),
+        ];
+        let r = upload(&game, files, false).unwrap();
+        assert_eq!(r.left_out, ["Extra/Other.asi", "Optional/Mod.asi"]);
+        assert_eq!(read(&game, "Scripts/Mod.asi"), "MZ");
+        assert!(exists(&game, "Scripts/Mod/data.bin"));
+        assert!(!exists(&game, "Scripts/Optional"));
+        assert!(!exists(&game, "Scripts/Extra"));
+    }
+
+    #[test]
+    fn an_asi_too_deep_for_the_loader_is_a_problem() {
+        let (_tmp, game) = game();
+        upload(&game, &[("Scripts/a/b/Deep.asi", "MZ")], false).unwrap();
+        let info = find(&game, "deep").unwrap().info();
+        assert!(info.problem.unwrap().contains("too deep"));
+        upload(&game, &[("Scripts/a/Fine.asi", "MZ")], false).unwrap();
+        assert_eq!(find(&game, "fine").unwrap().info().problem, None);
     }
 
     #[test]
