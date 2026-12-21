@@ -62,7 +62,8 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   an `.asi` file goes into `<game>/Scripts/`, with the files and folders next
   to it. DLLs, programs and READMEs next to it, e.g. a copy of the ASI
   loader, and the loader's own `global.ini`, are left out, and the page
-  names what was.
+  names what was. A zip with an `.asi` file next to a `Scripts` or `plugins`
+  folder, made to be extracted into the game's folder, is refused.
 - **Never overwrites** a file that isn't the mod's own: the upload is
   refused instead. A settings file named after the mod's `.asi` file, e.g.
   one the mod wrote when it ran, doesn't stop the upload: it's kept, and

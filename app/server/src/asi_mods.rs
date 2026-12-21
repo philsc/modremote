@@ -449,7 +449,8 @@ fn goes_with_plugin(name: &str) -> bool {
 /// and `plugins` folders in it keep their layout, at any depth, e.g. in a
 /// folder named after the mod. Without them, the `.asi` file nearest the
 /// top goes into `Scripts`, with the files and folders next to it. The rest
-/// is left out.
+/// is left out. A zip with an `.asi` file next to such a folder is refused:
+/// it's made for the game's own folder, where uploads don't put files.
 fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let all = walk(staging)?;
     // Uses a folder that is already there, in whatever case it has.
@@ -471,6 +472,23 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             folders.iter().position(is_root).map(|i| (parts, i))
         })
         .collect();
+    let is_loader_settings =
+        |rel: &str| LOADER_SETTINGS.contains(&file_name(rel).to_ascii_lowercase().as_str());
+    for parts in &all {
+        let (name, base) = parts.split_last().expect("a file has a name");
+        if !is_plugin(name) || base.iter().any(is_root) {
+            continue;
+        }
+        if let Some((beside, i)) = in_roots
+            .iter()
+            .find(|(p, i)| p[..*i] == *base && !is_loader_settings(&p.join("/")))
+        {
+            return Err(InstallError::Invalid(anyhow!(
+                "the zip has {name} next to a {} folder, so it's made to be extracted into the game's folder, which Mod Remote doesn't do; nothing was installed",
+                beside[*i]
+            )));
+        }
+    }
     let mut placed: Vec<(&Vec<String>, String)> = Vec::new();
     if in_roots
         .iter()
@@ -499,9 +517,7 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             placed.push((parts, join(&folder, &rest.join("/"))));
         }
     }
-    placed.retain(|(_, rel)| {
-        !LOADER_SETTINGS.contains(&file_name(rel).to_ascii_lowercase().as_str())
-    });
+    placed.retain(|(_, rel)| !is_loader_settings(rel));
 
     let mut seen = HashSet::new();
     let mut files = Vec::new();
@@ -651,7 +667,10 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         }
     }
     let is_kept = |rel: &str| kept.iter().any(|k| k.eq_ignore_ascii_case(rel));
-    let all_off = !old.is_empty() && old.iter().all(|m| !m.enabled());
+    // Off if every .asi file there is off. A missing one says nothing, so a
+    // mod uploaded again to bring it back is on.
+    let mut old_plugins = old.iter().flat_map(|m| &m.plugins).peekable();
+    let all_off = old_plugins.peek().is_some() && old_plugins.all(|(_, on)| !on);
 
     let mut undo = Undo::default();
     let step = (|| -> Result<()> {
@@ -1159,6 +1178,41 @@ mod tests {
     }
 
     #[test]
+    fn refuses_an_asi_next_to_a_plugin_folder() {
+        let (_tmp, game) = game();
+        for (files, folder) in [
+            (
+                [("Mod.asi", "MZ"), ("scripts/Mod.ini", "a=1")],
+                "a scripts folder",
+            ),
+            (
+                [("Mod.asi", "MZ"), ("plugins/Addon.asi", "MZ")],
+                "a plugins folder",
+            ),
+            (
+                [("Mod 1.0/Mod.asi", "MZ"), ("Mod 1.0/Scripts/a/b.asi", "MZ")],
+                "a Scripts folder",
+            ),
+        ] {
+            let e = invalid(upload(&game, &files, false));
+            assert!(e.contains("Mod.asi next to"), "{e}");
+            assert!(e.contains(folder), "{e}");
+            assert!(list(&game).unwrap().is_empty());
+            assert!(!exists(&game, "Scripts"));
+        }
+
+        // One that isn't next to the folder is just left out.
+        let files = &[("Scripts/Mod.asi", "MZ"), ("optional/Mod.asi", "MZ")];
+        let r = upload(&game, files, false).unwrap();
+        assert_eq!(r.left_out, ["optional/Mod.asi"]);
+        // The loader's settings are left out anyway, so they don't count.
+        let files = &[("Other.asi", "MZ"), ("scripts/global.ini", "x")];
+        let r = upload(&game, files, false).unwrap();
+        assert_eq!(r.left_out, ["scripts/global.ini"]);
+        assert!(exists(&game, "Scripts/Other.asi"));
+    }
+
+    #[test]
     fn refuses_two_files_for_one_place() {
         let (_tmp, game) = game();
         let e = invalid(upload(
@@ -1177,8 +1231,29 @@ mod tests {
         let info = find(&game, "examplemod").unwrap().info();
         assert!(info.problem.unwrap().contains("missing"));
         assert!(!info.enabled);
+
+        // Uploading it again brings it back, turned on.
+        let r = upload(&game, MOD, true).unwrap();
+        assert_eq!(r.replaced, ["ExampleMod"]);
+        assert_eq!(read(&game, "Scripts/ExampleMod.asi"), "MZ v1");
+        assert_eq!(summary(&game), [("examplemod".to_owned(), true)]);
+
+        fs::remove_file(game.root.join("Scripts/ExampleMod.asi")).unwrap();
         delete(&game, "examplemod").unwrap();
         assert!(list(&game).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_asi_thats_off_counts_even_if_another_is_missing() {
+        let (_tmp, game) = game();
+        let files = &[("Scripts/Alpha.asi", "MZ a"), ("Scripts/Beta.asi", "MZ b")];
+        upload(&game, files, false).unwrap();
+        set_enabled(&game, "alpha", false).unwrap();
+        fs::remove_file(game.root.join("Scripts/Beta.asi.disabled")).unwrap();
+        upload(&game, files, true).unwrap();
+        assert!(exists(&game, "Scripts/Alpha.asi.disabled"));
+        assert!(exists(&game, "Scripts/Beta.asi.disabled"));
+        assert_eq!(summary(&game), [("alpha".to_owned(), false)]);
     }
 
     #[test]
