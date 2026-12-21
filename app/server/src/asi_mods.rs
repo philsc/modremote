@@ -537,20 +537,15 @@ struct Layout {
 
 /// Whether a file is a document, e.g. a README, going by its name. An
 /// `.asi` or settings file isn't: a mod's name can start with "License".
-/// Nor is a `.txt` file named after one of the zip's `.asi` files, whose
-/// names without the extension, in lower case, are `stems`: the mod may
-/// read it.
+/// Nor is any file named after one of the zip's `.asi` files, whose names
+/// without the extension, in lower case, are `stems`: the mod may read it.
 fn is_document(name: &str, stems: &HashSet<String>) -> bool {
-    if is_plugin(name) || is_settings(name) {
+    if is_plugin(name) || is_settings(name) || is_named_after(name, stems) {
         return false;
     }
-    let lower = name.to_lowercase();
-    if let Some(base) = lower.strip_suffix(".txt") {
-        return !stems.contains(base);
-    }
-    let name = lower;
+    let name = name.to_lowercase();
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-    ["md", "pdf", "url", "html", "htm"].contains(&ext)
+    ["txt", "md", "pdf", "url", "html", "htm"].contains(&ext)
         || ["readme", "license", "licence", "changelog"]
             .iter()
             .any(|p| name.starts_with(p))
@@ -574,6 +569,16 @@ fn is_dll_or_program(name: &str) -> bool {
     lower.ends_with(".dll") || lower.ends_with(".exe")
 }
 
+/// Refuses a zip for having both `.asi` files, given by the parts of their
+/// paths in it.
+fn variants(a: &[String], b: &[String]) -> InstallError {
+    InstallError::Invalid(anyhow!(
+        "the zip has both {} and {}, which may be different versions of the mod, so nothing was installed; upload a zip with just the one you want",
+        a.join("/"),
+        b.join("/")
+    ))
+}
+
 /// Where the files of the zip extracted into `staging` go. The `scripts` and
 /// `plugins` folders in it keep their layout, at any depth, e.g. in a folder
 /// named after the mod, except for files that many zips have, see
@@ -589,8 +594,10 @@ fn is_dll_or_program(name: &str) -> bool {
 /// the game's own folder, where uploads don't put files. So is one whose
 /// `scripts` and `plugins` folders with `.asi` files are in different
 /// folders: those may be variants of the mod, and the loader would load all
-/// of them. Without such folders, so is one whose `.asi` files nearest the
-/// top are in different folders: picking one would be a guess.
+/// of them. The same goes for two `.asi` files of the same name in them. So
+/// is one with a bare `.asi` file as near the top as those folders, or
+/// nearer, and, without such folders, one whose `.asi` files nearest the top
+/// are in different folders: picking one would be a guess.
 fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let all = walk(staging)?;
     // Uses a folder that is already there, in whatever case it has.
@@ -649,11 +656,19 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let mut placed: Vec<(&Vec<String>, String)> = Vec::new();
     // The folder that every `Scripts` and `plugins` folder with an `.asi`
     // file is in.
-    let mods_parent = in_roots
+    let first_in_root = in_roots
         .iter()
         .find(|(parts, _)| is_plugin(&parts.join("/")))
-        .map(|(parts, i)| parts[..*i].join("/"));
-    if let Some(mods_parent) = mods_parent {
+        .copied();
+    if let Some((first, depth)) = first_in_root {
+        // One further down, e.g. in `optional` next to `Scripts`, is just
+        // left out.
+        if let Some(bare) = all.iter().find(|p| {
+            is_plugin(&p.join("/")) && p.len() - 1 <= depth && !p[..p.len() - 1].iter().any(is_root)
+        }) {
+            return Err(variants(bare, first));
+        }
+        let mods_parent = first[..depth].join("/");
         for (parts, i) in in_roots {
             let rest = &parts[i + 1..];
             if !parts[..i].join("/").eq_ignore_ascii_case(&mods_parent) || is_generic(rest, &stems)
@@ -675,11 +690,7 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             .iter()
             .find(|p| p.len() == top.len() && is_plugin(&p.join("/")) && !p.starts_with(base))
         {
-            return Err(InstallError::Invalid(anyhow!(
-                "the zip has both {} and {}, which may be different versions of the mod, so nothing was installed; upload a zip with just the one you want",
-                top.join("/"),
-                other.join("/")
-            )));
+            return Err(variants(top, other));
         }
         let folder = target(DEFAULT_FOLDER);
         for parts in &all {
@@ -708,6 +719,12 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             )));
         }
         files.push((path_in(staging, &parts.join("/")), rel.clone()));
+    }
+    let mut by_stem: HashMap<String, &Vec<String>> = HashMap::new();
+    for (parts, rel) in placed.iter().filter(|(_, rel)| is_plugin(rel)) {
+        if let Some(other) = by_stem.insert(stem(rel).to_lowercase(), parts) {
+            return Err(variants(other, parts));
+        }
     }
     let left_out = all
         .iter()
@@ -815,8 +832,10 @@ fn is_in_own_folder(rel: &str, stems: &HashSet<String>, files: &[&str], others: 
 }
 
 /// Installs the ASI mod in the zip extracted into `staging`. An ASI mod
-/// with any of the same `.asi` files' names is refused unless `replace`,
-/// in which case its files are moved to `mods-backup/`, except settings
+/// with any of the same `.asi` files' names is refused if the zip lacks the
+/// one that mod is named after, e.g. if they only share a helper, since
+/// replacing it would remove it. Otherwise it's refused unless `replace`, in
+/// which case its files are moved to `mods-backup/`, except settings
 /// changed since they were installed, which stay, or go along if the `.asi`
 /// file they're named after is in another folder now, and the new one is
 /// disabled if the old one was. A file that's already there and isn't the
@@ -835,19 +854,39 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         .filter(|rel| is_plugin(rel))
         .collect();
     let stems: HashSet<String> = plugins.iter().map(|p| stem(p).to_lowercase()).collect();
-    let primary = plugins
-        .iter()
-        .min_by_key(|p| (p.matches('/').count(), p.to_ascii_lowercase()))
-        .expect("the layout has an .asi file");
-    let id = stem(primary).to_lowercase();
-    let name = stem(primary).to_owned();
-
     let (old, others): (Vec<AsiMod>, Vec<AsiMod>) = list(game)?.into_iter().partition(|m| {
         stems.contains(&m.id)
             || m.plugins
                 .iter()
                 .any(|(p, _)| stems.contains(&stem(p).to_lowercase()))
     });
+    // Sharing e.g. a helper doesn't make the zip a version of the old mod.
+    if let Some(other) = old.iter().find(|m| !stems.contains(&m.id)) {
+        let is_shared = |p: &&&str| {
+            other
+                .plugins
+                .iter()
+                .any(|(o, _)| stem(o).to_lowercase() == stem(p).to_lowercase())
+        };
+        let shared = plugins.iter().find(is_shared).expect("they share one");
+        return Err(InstallError::Invalid(anyhow!(
+            "{} is also part of the ASI mod {}, and the zip has no {}{ASI}, so it isn't a version of that mod and nothing was installed; delete {} first to install this mod",
+            file_name(shared),
+            other.name,
+            other.name,
+            other.name
+        )));
+    }
+    // An update keeps the mod's name, whatever .asi files it adds.
+    let primary = plugins
+        .iter()
+        .min_by_key(|p| {
+            let is_new = !old.iter().any(|m| m.id == stem(p).to_lowercase());
+            (is_new, p.matches('/').count(), p.to_ascii_lowercase())
+        })
+        .expect("the layout has an .asi file");
+    let id = stem(primary).to_lowercase();
+    let name = stem(primary).to_owned();
     if !old.is_empty() && !replace {
         return Err(InstallError::Conflicts(
             old.iter().map(|m| m.name.clone()).collect(),
@@ -1313,6 +1352,19 @@ mod tests {
         assert!(exists(&game, "Scripts/LicenseFix.asi"));
         assert!(exists(&game, "Scripts/LicenseFix.ini"));
         assert!(exists(&game, "Scripts/helper.dll"));
+        delete(&game, "licensefix").unwrap();
+
+        // Nor is any other file named after the .asi file.
+        let files = &[
+            ("Scripts/LicenseFix.asi", "MZ"),
+            ("Scripts/LicenseFix.dll", "MZ"),
+            ("Scripts/licensefix.dat", "data"),
+            ("Scripts/LICENSE", "x"),
+        ];
+        let r = upload(&game, files, false).unwrap();
+        assert_eq!(r.left_out, ["Scripts/LICENSE"]);
+        assert!(exists(&game, "Scripts/LicenseFix.dll"));
+        assert!(exists(&game, "Scripts/licensefix.dat"));
     }
 
     #[test]
@@ -1533,6 +1585,38 @@ mod tests {
         assert_eq!(mods[0].name, "Main");
         let r = upload(&game, files, true).unwrap();
         assert_eq!(r.replaced, ["Main"]);
+    }
+
+    #[test]
+    fn an_update_that_adds_an_asi_keeps_the_name() {
+        let (_tmp, game) = game();
+        upload(&game, &[("Scripts/Main.asi", "MZ v1")], false).unwrap();
+        let files = &[("Scripts/Main.asi", "MZ v2"), ("Scripts/Addon.asi", "MZ")];
+        let r = upload(&game, files, true).unwrap();
+        assert_eq!(r.installed, ["Main"]);
+        assert_eq!(r.replaced, ["Main"]);
+        assert_eq!(summary(&game), [("main".to_owned(), true)]);
+        assert!(exists(&game, "Scripts/Addon.asi"));
+    }
+
+    #[test]
+    fn a_shared_helper_doesnt_replace_another_mod() {
+        let (_tmp, game) = game();
+        let a = &[("Scripts/A.asi", "MZ a"), ("Scripts/Common.asi", "MZ")];
+        upload(&game, a, false).unwrap();
+        for common in ["Scripts/Common.asi", "Scripts/B/common.asi"] {
+            let b = &[("Scripts/B.asi", "MZ b"), (common, "MZ")];
+            for replace in [false, true] {
+                let e = invalid(upload(&game, b, replace));
+                assert!(e.contains(file_name(common)), "{e}");
+                assert!(e.contains("part of the ASI mod A,"), "{e}");
+                assert!(e.contains("delete A first"), "{e}");
+            }
+        }
+        assert_eq!(summary(&game), [("a".to_owned(), true)]);
+        assert!(exists(&game, "Scripts/A.asi"));
+        assert!(exists(&game, "Scripts/Common.asi"));
+        assert!(!exists(&game, "Scripts/B.asi"));
     }
 
     #[test]
@@ -2072,6 +2156,47 @@ mod tests {
         upload(&game, files, false).unwrap();
         assert!(exists(&game, "Scripts/A.asi"));
         assert!(exists(&game, "plugins/B.asi"));
+    }
+
+    #[test]
+    fn refuses_a_bare_variant_as_near_the_top_as_a_plugin_folder() {
+        let (_tmp, game) = game();
+        for (a, b) in [
+            ("Mod.asi", "Optional/Scripts/Mod.asi"),
+            ("Fast/Mod.asi", "Slow/Scripts/Mod.asi"),
+            ("Slow/Mod.asi", "Fast/plugins/ModFast.asi"),
+            ("m/Mod.asi", "m/Optional/Scripts/Mod.asi"),
+        ] {
+            let e = invalid(upload(&game, &[(a, "MZ"), (b, "MZ")], false));
+            assert!(e.contains("different versions of the mod"), "{e}");
+            assert!(e.contains(a) && e.contains(b), "{e}");
+            assert!(list(&game).unwrap().is_empty());
+            assert!(!exists(&game, "Scripts"));
+        }
+        // Further down it's just left out.
+        for (a, b) in [
+            ("optional/Mod.asi", "Scripts/Mod.asi"),
+            ("m/optional/Mod2.asi", "m/Scripts/Mod2.asi"),
+        ] {
+            let r = upload(&game, &[(a, "MZ optional"), (b, "MZ")], false).unwrap();
+            assert_eq!(r.left_out, [a]);
+        }
+        assert_eq!(read(&game, "Scripts/Mod.asi"), "MZ");
+    }
+
+    #[test]
+    fn refuses_two_asi_files_of_the_same_name() {
+        let (_tmp, game) = game();
+        for (a, b) in [
+            ("Scripts/Mod.asi", "Scripts/Optional/Mod.asi"),
+            ("Scripts/Mod.asi", "plugins/mod.ASI"),
+        ] {
+            let e = invalid(upload(&game, &[(a, "MZ"), (b, "MZ")], false));
+            assert!(e.contains("different versions of the mod"), "{e}");
+            assert!(e.contains(a) && e.contains(b), "{e}");
+            assert!(list(&game).unwrap().is_empty());
+            assert!(!exists(&game, "Scripts"));
+        }
     }
 
     #[test]

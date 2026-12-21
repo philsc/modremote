@@ -62,7 +62,7 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   `.asi` file goes into `<game>/Scripts/`, with the files and folders next
   to it. These are left out:
   - directly in the `Scripts` or `plugins` folder, or next to a lone `.asi`
-    file: READMEs and other documents, `.txt` files not named after an
+    file: READMEs, `.txt` files and other documents not named after an
     `.asi` file in the zip, and a `fomod` folder, which is for mod managers.
     Many zips have these under the same names, and two mods can't share a
     file.
@@ -80,9 +80,15 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   made to be extracted into the game's folder, is refused. So is one with
   `.asi` files in the `Scripts` or `plugins` folders of different folders,
   e.g. `Fast/Scripts` and `Slow/Scripts`: they may be variants of the mod,
-  and the ASI loader would load all of them. A zip with neither folder is
-  refused too if its `.asi` files nearest the top are in different folders,
-  e.g. `Fast/Mod.asi` and `Slow/Mod.asi`.
+  and the ASI loader would load all of them. Other zips that may
+  have variants of the mod are refused too:
+  - if two `.asi` files in those folders have the same name, e.g.
+    `Scripts/Mod.asi` and `Scripts/Optional/Mod.asi`.
+  - if another `.asi` file is as near the top as the folder that has `Scripts`
+    or `plugins` in it, or nearer, e.g. `Mod.asi` and
+    `Optional/Scripts/Mod.asi`.
+  - if there's neither folder, and the `.asi` files nearest the top are in
+    different folders, e.g. `Fast/Mod.asi` and `Slow/Mod.asi`.
 
 - **Never overwrites** a file that isn't the mod's own: the upload is
   refused instead, also if the file is another mod's and is missing. A
@@ -113,7 +119,9 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   is every settings file of a mod you installed by hand; the new version's
   copy, if it has one, isn't installed then. If the new version's `.asi`
   file goes into another folder, the kept settings files named after it
-  move there too.
+  move there too. A zip that shares an `.asi` file with a mod, e.g. a
+  helper, but lacks the one that mod is named after isn't a version of it:
+  the upload is refused, and you'd have to delete that mod first.
 
 ### Installing the Ultimate ASI Loader
 
