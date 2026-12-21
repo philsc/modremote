@@ -13,11 +13,12 @@ use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use modremote_core::{
     ApiError, BackupEntry, EmlInstallResult, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES,
-    MIN_PIN_LEN, ModInfo, PinRequest, SavesBackupResult, Session, Status, valid_pin,
+    MIN_PIN_LEN, ModInfo, ModKind, PinRequest, SavesBackupResult, Session, Status, valid_pin,
 };
 use serde::Deserialize;
 
 use crate::asi;
+use crate::asi_mods;
 use crate::auth::{Auth, LoginError, SetupError};
 use crate::backups::{self, OpenError};
 use crate::eml;
@@ -84,6 +85,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}/enable", post(enable))
         .route("/api/mods/{folder}/disable", post(disable))
         .route("/api/mods/{folder}", delete(delete_mod))
+        .route("/api/asi-mods/{id}/enable", post(enable_asi))
+        .route("/api/asi-mods/{id}/disable", post(disable_asi))
+        .route("/api/asi-mods/{id}", delete(delete_asi))
         .route("/api/eml/install", post(install_eml))
         .route("/api/asi-loader/install", post(install_asi_loader))
         .route("/api/saves/backup", post(back_up_saves))
@@ -554,27 +558,49 @@ async fn list_mods(
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<ModInfo>>> {
     require_login(&state, &headers)?;
-    Ok(Json(require_game(&state)?.list()?))
+    let game = require_game(&state)?.clone();
+    let mods = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<ModInfo>> {
+        let mut mods = game.list()?;
+        mods.extend(asi_mods::list(&game)?.iter().map(asi_mods::AsiMod::info));
+        // Enabled ones first, each group sorted by name, as `Game::list`.
+        mods.sort_by_key(|m| (!m.enabled, m.name.to_lowercase(), m.folder.clone()));
+        Ok(mods)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(mods))
+}
+
+/// Says which mod a request is about isn't there.
+fn locate(game: &Game, kind: ModKind, folder: &str) -> ApiResult<()> {
+    let found = match kind {
+        ModKind::Eml => game.locate(folder).map(|_| ()),
+        ModKind::Asi => asi_mods::find(game, folder).map(|_| ()),
+    };
+    found.map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))
 }
 
 async fn set_enabled(
     state: Arc<AppState>,
     headers: HeaderMap,
+    kind: ModKind,
     folder: String,
     enable: bool,
 ) -> ApiResult<StatusCode> {
     require_login(&state, &headers)?;
     let changes = state.changes.clone().lock_owned().await;
     let game = require_stopped(&state).await?;
-    game.locate(&folder)
-        .map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    locate(game, kind, &folder)?;
     // A rename may wait a moment on Windows (see `mods::rename`). As with
     // an upload, the lock goes with the move, which goes on even if the
     // client goes away.
     let game = game.clone();
     tokio::task::spawn_blocking(move || {
         let _changes = changes;
-        game.set_enabled(&folder, enable)
+        match kind {
+            ModKind::Eml => game.set_enabled(&folder, enable),
+            ModKind::Asi => asi_mods::set_enabled(&game, &folder, enable),
+        }
     })
     .await
     .map_err(anyhow::Error::from)??;
@@ -586,7 +612,7 @@ async fn enable(
     headers: HeaderMap,
     Path(folder): Path<String>,
 ) -> ApiResult<StatusCode> {
-    set_enabled(state, headers, folder, true).await
+    set_enabled(state, headers, ModKind::Eml, folder, true).await
 }
 
 async fn disable(
@@ -594,7 +620,31 @@ async fn disable(
     headers: HeaderMap,
     Path(folder): Path<String>,
 ) -> ApiResult<StatusCode> {
-    set_enabled(state, headers, folder, false).await
+    set_enabled(state, headers, ModKind::Eml, folder, false).await
+}
+
+async fn enable_asi(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    set_enabled(state, headers, ModKind::Asi, id, true).await
+}
+
+async fn disable_asi(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    set_enabled(state, headers, ModKind::Asi, id, false).await
+}
+
+async fn delete_asi(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    remove(state, headers, ModKind::Asi, id).await
 }
 
 async fn delete_mod(
@@ -602,17 +652,28 @@ async fn delete_mod(
     headers: HeaderMap,
     Path(folder): Path<String>,
 ) -> ApiResult<StatusCode> {
+    remove(state, headers, ModKind::Eml, folder).await
+}
+
+async fn remove(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    kind: ModKind,
+    folder: String,
+) -> ApiResult<StatusCode> {
     require_login(&state, &headers)?;
     let changes = state.changes.clone().lock_owned().await;
     let game = require_stopped(&state).await?;
-    game.locate(&folder)
-        .map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    locate(game, kind, &folder)?;
     // Deleting a big mod takes a while, and its move may wait on Windows,
     // so it runs as `set_enabled` does.
     let game = game.clone();
     tokio::task::spawn_blocking(move || {
         let _changes = changes;
-        game.delete(&folder)
+        match kind {
+            ModKind::Eml => game.delete(&folder),
+            ModKind::Asi => asi_mods::delete(&game, &folder),
+        }
     })
     .await
     .map_err(anyhow::Error::from)??;
@@ -1592,6 +1653,112 @@ mod tests {
         let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
         assert!(r.backup.is_some());
         assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
+    }
+
+    async fn mods_of(h: &Harness, cookie: &str) -> Vec<ModInfo> {
+        let req = with(
+            cookie,
+            Request::get("/api/mods").body(Body::empty()).unwrap(),
+        );
+        let (status, _, body) = h.send(PHONE, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn asi_zip(name: &str, body: &str) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, body) in [
+            (format!("{name}/Scripts/{name}.asi"), body),
+            (format!("{name}/readme.txt"), "hi"),
+        ] {
+            w.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(body.as_bytes()).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn manages_asi_mods() {
+        use modremote_core::ModKind;
+
+        let h = harness(|| false);
+        let c = h.log_in().await;
+        write_mod(&h.game.enabled_dir(), "bags", "bags", "Bags");
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(&c, upload_req("/api/upload", asi_zip("Chests", "MZ 1"))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: InstallResult = serde_json::from_str(&body).unwrap();
+        assert_eq!(r.installed, ["Chests"]);
+        assert_eq!(r.left_out, ["Chests/readme.txt"]);
+
+        let mods = mods_of(&h, &c).await;
+        let summary: Vec<_> = mods
+            .iter()
+            .map(|m| (m.kind, m.folder.as_str(), m.enabled))
+            .collect();
+        assert_eq!(
+            summary,
+            [(ModKind::Eml, "bags", true), (ModKind::Asi, "chests", true)]
+        );
+
+        let post = |uri: &str| with(&c, Request::post(uri).body(Body::empty()).unwrap());
+        let (status, _, body) = h.send(PHONE, post("/api/asi-mods/chests/disable")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(h.game.root.join("Scripts/Chests.asi.disabled").is_file());
+        // Disabled ones come last.
+        assert_eq!(mods_of(&h, &c).await[1].folder, "chests");
+        assert!(!mods_of(&h, &c).await[1].enabled);
+
+        // An EML mod of that name is another mod.
+        let (status, _, _) = h.send(PHONE, post("/api/mods/chests/enable")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = h.send(PHONE, post("/api/asi-mods/bags/enable")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // An update asks first.
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(&c, upload_req("/api/upload", asi_zip("Chests", "MZ 2"))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let e: ApiError = serde_json::from_str(&body).unwrap();
+        assert_eq!(e.conflicts, ["Chests"]);
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    upload_req("/api/upload?replace=true", asi_zip("Chests", "MZ 2")),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(h.game.root.join("Scripts/Chests.asi.disabled")).unwrap(),
+            "MZ 2"
+        );
+
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::delete("/api/asi-mods/chests")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(mods_of(&h, &c).await.len(), 1);
+        assert!(!h.game.root.join("Scripts/Chests.asi.disabled").exists());
     }
 
     #[tokio::test]

@@ -542,7 +542,7 @@ fn curl_program() -> PathBuf {
     PathBuf::from("curl")
 }
 
-fn sha256_of(path: &Path) -> Result<[u8; 32]> {
+pub(crate) fn sha256_of(path: &Path) -> Result<[u8; 32]> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 1 << 16];

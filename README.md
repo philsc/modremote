@@ -11,8 +11,16 @@ the PC and serves a page on your home network. From that page you can:
 - delete mods
 - back up the save games, and look through and download the backups
 
-It works with mods for [EML](https://brabb3l.github.io/kfc-parser/eml/), the
-Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
+It works with two kinds of mods:
+
+- **EML mods**, for [EML](https://brabb3l.github.io/kfc-parser/eml/), the
+  Enshrouded Mod Loader: folders with a `mod.json` in `<game>/mods/`.
+- **ASI mods**, for the
+  [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader):
+  `.asi` files, usually in `<game>/Scripts/`, with any files of theirs. See
+  [ASI mods](#asi-mods) below.
+
+For EML mods:
 
 - **Turning a mod off** moves its folder to `<game>/mods-disabled/`, which EML
   doesn't read. EML has no list of enabled mods of its own.
@@ -22,7 +30,8 @@ Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
   there once you don't need them.
 - **While Enshrouded is running**, changes are refused, because the game only
   reads mods when it starts.
-- **Shroudtopia mods** are not supported.
+- **Shroudtopia mods** and **Kiln mods** are not supported. For a mod
+  with several downloads, upload the one for EML or the ASI loader.
 
 ### Installing EML
 
@@ -43,6 +52,30 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
   also goes by `dinput8.dll`, isn't taken for EML.
 - The save games are backed up first (see below). If that fails, EML isn't
   installed.
+
+### ASI mods
+
+An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
+
+- **Where its files go:** the zip's `Scripts` or `plugins` folders keep
+  their layout, also inside a folder named after the mod. A zip with just
+  an `.asi` file goes into `<game>/Scripts/`, with the files and folders next
+  to it. DLLs, programs and READMEs next to it, e.g. a copy of the ASI
+  loader, and the loader's own `global.ini`, are left out, and the page
+  names what was.
+- **Never overwrites** a file that isn't the mod's own: the upload is
+  refused instead.
+- **What was installed** is recorded in `<game>/.modremote-asi/`, so that
+  deleting the mod deletes its files. An ASI mod you put there by hand
+  is listed too, by its `.asi` file; deleting it deletes just that file.
+- **Turning a mod off** renames its `.asi` files to `.asi.disabled`, which
+  the loader skips. Its settings stay where they are.
+- **Uploading a mod you already have** (an `.asi` file of the same name)
+  asks before replacing it. The old copy goes to
+  `<game>/mods-backup/asi-<name>-<time>/`. A settings file (`.ini`, `.cfg`,
+  `.json` and the like) you changed since it was installed is kept, and so
+  is every settings file of a mod you installed by hand; the new version's
+  copy isn't installed then.
 
 ### Installing the Ultimate ASI Loader
 
@@ -307,6 +340,7 @@ Layout:
 - `app/server`: the axum server. The main modules:
   - `mods.rs`: listing, turning mods on and off, deleting.
   - `install.rs`: installing from zips.
+  - `asi_mods.rs`: ASI mods.
   - `auth.rs`: the PIN and sessions.
   - `eml.rs`, `asi.rs`: installing EML and the Ultimate ASI Loader.
   - `saves.rs`: backing up the save games.

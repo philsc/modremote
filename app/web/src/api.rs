@@ -268,11 +268,30 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
         }
         Err(f) => return Err(f),
     };
-    let mut note = format!("Installed {}.", result.installed.join(", "));
-    if !result.replaced.is_empty() {
-        note.push_str(&format!(" Replaced {}.", result.replaced.join(", ")));
+    Ok(Some(upload_note(&result)))
+}
+
+/// What the page says about an upload that installed `r`.
+fn upload_note(r: &InstallResult) -> String {
+    let mut note = format!("Installed {}.", r.installed.join(", "));
+    if !r.replaced.is_empty() {
+        note.push_str(&format!(" Replaced {}.", r.replaced.join(", ")));
     }
-    Ok(Some(note))
+    if !r.kept_settings.is_empty() {
+        note.push_str(&format!(
+            " Kept your changed settings in {}; the old copy is in mods-backup.",
+            r.kept_settings.join(", ")
+        ));
+    }
+    if !r.left_out.is_empty() {
+        const SHOWN: usize = 5;
+        let mut names = r.left_out[..r.left_out.len().min(SHOWN)].join(", ");
+        if r.left_out.len() > SHOWN {
+            names.push_str(&format!(" and {} more", r.left_out.len() - SHOWN));
+        }
+        note.push_str(&format!(" Left out of the zip: {names}."));
+    }
+    note
 }
 
 /// Has the server download and install EML. `replace` says the user
@@ -432,6 +451,20 @@ mod tests {
         }
         assert_eq!(decode("100%"), "100%");
         assert_eq!(decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn notes_what_an_upload_did() {
+        let r = InstallResult {
+            installed: vec!["Example".into()],
+            replaced: vec!["Example".into()],
+            left_out: (1..=7).map(|n| format!("f{n}")).collect(),
+            kept_settings: vec!["Scripts/Example.ini".into()],
+        };
+        assert_eq!(
+            upload_note(&r),
+            "Installed Example. Replaced Example. Kept your changed settings in Scripts/Example.ini; the old copy is in mods-backup. Left out of the zip: f1, f2, f3, f4, f5 and 2 more."
+        );
     }
 
     #[test]
