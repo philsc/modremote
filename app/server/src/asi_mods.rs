@@ -67,6 +67,9 @@ pub struct AsiMod {
     /// The `.asi` files there are, by their enabled paths in the game's
     /// folder, and whether each is enabled.
     plugins: Vec<(String, bool)>,
+    /// Those of `plugins` that are there both enabled and disabled. They
+    /// count as enabled, since the loader loads them.
+    doubled: Vec<String>,
     record: Option<Record>,
 }
 
@@ -91,6 +94,11 @@ impl AsiMod {
         let shown = |rel: &str| rel.replace('/', std::path::MAIN_SEPARATOR_STR);
         let problem = if self.plugins.is_empty() {
             Some("its .asi file is missing".to_owned())
+        } else if let Some(rel) = self.doubled.first() {
+            let rel = shown(rel);
+            Some(format!(
+                "both {rel} and {rel}{OFF} are there, so it can't be turned off; delete one of the two files"
+            ))
         } else if self.plugins.iter().any(|(_, on)| !on) && self.enabled() {
             Some("only some of its .asi files are on; turn it off and on again".to_owned())
         } else if let Some((rel, _)) = self.plugins.iter().find(|(p, _)| is_too_deep(p)) {
@@ -312,6 +320,7 @@ pub fn list(game: &Game) -> Result<Vec<AsiMod>> {
                 id,
                 name,
                 plugins,
+                doubled: Vec::new(),
                 record: Some(record),
             },
         );
@@ -330,10 +339,20 @@ pub fn list(game: &Game) -> Result<Vec<AsiMod>> {
                 id,
                 name: stem(&rel).to_owned(),
                 plugins: Vec::new(),
+                doubled: Vec::new(),
                 record: None,
             });
-            if !m.plugins.iter().any(|(p, _)| p.eq_ignore_ascii_case(&rel)) {
-                m.plugins.push((rel, enabled));
+            match m
+                .plugins
+                .iter_mut()
+                .find(|(p, _)| p.eq_ignore_ascii_case(&rel))
+            {
+                Some((_, on)) if *on != enabled => {
+                    *on = true;
+                    m.doubled.push(rel);
+                }
+                Some(_) => {}
+                None => m.plugins.push((rel, enabled)),
             }
         }
     }
@@ -403,16 +422,27 @@ pub fn delete(game: &Game, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file or folder is one that macOS adds to zips: the
+/// `__MACOSX` folder, which has a `._` file with metadata for each real
+/// file, named like it, or Finder's `.DS_Store`.
+fn is_mac_metadata(name: &str) -> bool {
+    name == "__MACOSX" || name == ".DS_Store" || name.starts_with("._")
+}
+
 /// Every file under `dir`, as the names of the folders it's in and its own,
-/// sorted.
+/// sorted, without macOS's metadata.
 fn walk(dir: &Path) -> Result<Vec<Vec<String>>> {
     let mut files = Vec::new();
     let mut queue = vec![(dir.to_path_buf(), Vec::new())];
     while let Some((d, parts)) = queue.pop() {
         for entry in fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
             let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_mac_metadata(&name) {
+                continue;
+            }
             let mut p: Vec<String> = parts.clone();
-            p.push(entry.file_name().to_string_lossy().into_owned());
+            p.push(name);
             if entry.file_type()?.is_dir() {
                 queue.push((entry.path(), p));
             } else {
@@ -453,9 +483,10 @@ struct Layout {
     left_out: Vec<String>,
 }
 
-/// Whether a file is a document, e.g. a README, going by its name.
+/// Whether a file is a document, e.g. a README, going by its name. An
+/// `.asi` or settings file isn't: a mod's name can start with "License".
 fn is_document(name: &str) -> bool {
-    if is_plugin(name) {
+    if is_plugin(name) || is_settings(name) {
         return false;
     }
     let name = name.to_ascii_lowercase();
@@ -476,10 +507,12 @@ fn goes_with_plugin(name: &str) -> bool {
 /// Where the files of the zip extracted into `staging` go. The `scripts`
 /// and `plugins` folders in it keep their layout, at any depth, e.g. in a
 /// folder named after the mod, except that documents directly in them are
-/// left out: every mod's README would go to the same place. Without them, the `.asi` file nearest the
-/// top goes into `Scripts`, with the files and folders next to it, but not
-/// `.asi` files in those folders: they may be alternatives to it, and the
-/// loader would load them too. The rest is left out. A zip with an `.asi` file next to such a folder is refused:
+/// left out: every mod's README would go to the same place. Without them,
+/// the `.asi` file nearest the top goes into `Scripts`, with the files and
+/// folders next to it, but not `.asi` files in those folders: they may be
+/// alternatives to it, and the loader would load them too. The rest is left
+/// out, and so is every `.asi.disabled` file, which would be listed as a mod
+/// of its own. A zip with an `.asi` file next to such a folder is refused:
 /// it's made for the game's own folder, where uploads don't put files.
 fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let all = walk(staging)?;
@@ -555,7 +588,8 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             placed.push((parts, join(&folder, &rest.join("/"))));
         }
     }
-    placed.retain(|(_, rel)| !is_loader_settings(rel));
+    let is_off = |rel: &str| matches!(plugin_file(file_name(rel)), Some((_, false)));
+    placed.retain(|(_, rel)| !is_loader_settings(rel) && !is_off(rel));
 
     let mut seen = HashSet::new();
     let mut files = Vec::new();
@@ -1072,15 +1106,101 @@ mod tests {
             [("a".to_owned(), true), ("b".to_owned(), true)]
         );
 
-        // A DLL may be one the mod needs, and an .asi is never a document.
+        // A DLL may be one the mod needs, and neither an .asi file nor its
+        // settings are ever a document.
         let files = &[
             ("Scripts/LicenseFix.asi", "MZ"),
+            ("Scripts/LicenseFix.ini", "a=1"),
             ("Scripts/helper.dll", "MZ"),
         ];
         let r = upload(&game, files, false).unwrap();
         assert!(r.left_out.is_empty());
         assert!(exists(&game, "Scripts/LicenseFix.asi"));
+        assert!(exists(&game, "Scripts/LicenseFix.ini"));
         assert!(exists(&game, "Scripts/helper.dll"));
+    }
+
+    #[test]
+    fn ignores_mac_metadata() {
+        let (_tmp, game) = game();
+        for files in [
+            &[
+                ("Scripts/Mod.asi", "MZ"),
+                ("Scripts/._Mod.asi", "meta"),
+                ("Scripts/.DS_Store", "meta"),
+                ("__MACOSX/Scripts/._Mod.asi", "meta"),
+            ][..],
+            &[
+                ("Bare.asi", "MZ"),
+                (".DS_Store", "meta"),
+                ("__MACOSX/._Bare.asi", "meta"),
+            ],
+        ] {
+            let r = upload(&game, files, false).unwrap();
+            assert!(r.left_out.is_empty(), "{:?}", r.left_out);
+        }
+        assert_eq!(
+            files_in(&game.root.join("Scripts")).unwrap(),
+            ["Bare.asi", "Mod.asi"]
+        );
+        assert_eq!(
+            summary(&game),
+            [("bare".to_owned(), true), ("mod".to_owned(), true)]
+        );
+
+        // A zip with nothing else has no .asi file.
+        let staging = tempfile::tempdir().unwrap();
+        fs::create_dir(staging.path().join("__MACOSX")).unwrap();
+        fs::write(staging.path().join("__MACOSX/._Mod.asi"), "meta").unwrap();
+        assert!(!has_plugin(staging.path()).unwrap());
+    }
+
+    #[test]
+    fn leaves_out_asi_files_that_are_off() {
+        let (_tmp, game) = game();
+        for (files, off) in [
+            (
+                [("Scripts/A.asi", "MZ"), ("Scripts/B.asi.disabled", "MZ")],
+                "Scripts/B.asi.disabled",
+            ),
+            (
+                [("C.asi", "MZ"), ("sub/D.ASI.Disabled", "MZ")],
+                "sub/D.ASI.Disabled",
+            ),
+        ] {
+            let r = upload(&game, &files, false).unwrap();
+            assert_eq!(r.left_out, [off]);
+        }
+        assert_eq!(
+            summary(&game),
+            [("a".to_owned(), true), ("c".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn an_asi_thats_both_on_and_off_is_a_problem() {
+        // Windows doesn't mind the case, and either name can sort first.
+        for off_name in ["ExampleMod.asi.disabled", "EXAMPLEMOD.ASI.disabled"] {
+            for recorded in [true, false] {
+                let (_tmp, game) = game();
+                if recorded {
+                    upload(&game, MOD, false).unwrap();
+                } else {
+                    fs::create_dir_all(game.root.join("Scripts")).unwrap();
+                    fs::write(game.root.join("Scripts/ExampleMod.asi"), "MZ").unwrap();
+                }
+                let off_path = game.root.join("Scripts").join(off_name);
+                fs::write(&off_path, "MZ old").unwrap();
+                let info = find(&game, "examplemod").unwrap().info();
+                assert!(info.enabled);
+                assert!(info.problem.unwrap().contains("can't be turned off"));
+
+                fs::remove_file(&off_path).unwrap();
+                let info = find(&game, "examplemod").unwrap().info();
+                assert!(info.enabled);
+                assert_eq!(info.problem, None);
+            }
+        }
     }
 
     #[test]

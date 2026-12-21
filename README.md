@@ -63,9 +63,11 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   an `.asi` file goes into `<game>/Scripts/`, with the files and folders next
   to it. DLLs, programs and READMEs next to it, e.g. a copy of the ASI
   loader, the loader's own `global.ini`, and `.asi` files in the folders
-  next to it, which may be other variants of the mod, are left out, and the
-  page names what was. A zip with an `.asi` file next to a `Scripts` or `plugins`
-  folder, made to be extracted into the game's folder, is refused.
+  next to it, which may be other variants of the mod, are left out, and so
+  are `.asi.disabled` files anywhere in the zip. The page names what was
+  left out, except for the metadata that macOS adds to zips. A zip with an
+  `.asi` file next to a `Scripts` or `plugins` folder, made to be extracted
+  into the game's folder, is refused.
 - **Never overwrites** a file that isn't the mod's own: the upload is
   refused instead, also if the file is another mod's and is missing. A
   settings file named after the mod's `.asi` file, e.g. one the mod wrote
@@ -75,7 +77,9 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   deleting the mod deletes its files. An ASI mod you put there by hand
   is listed too, by its `.asi` file; deleting it deletes just that file.
 - **Turning a mod off** renames its `.asi` files to `.asi.disabled`, which
-  the loader skips. Its settings stay where they are.
+  the loader skips. Its settings stay where they are. If a file is there
+  under both names, the page says so, and the mod can't be turned off until
+  you delete one of them.
 - **Uploading a mod you already have** (an `.asi` file of the same name)
   asks before replacing it. The old copy goes to
   `<game>/mods-backup/asi-<name>-<time>/`. A settings file (`.ini`, `.cfg`,
