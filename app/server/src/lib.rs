@@ -2,6 +2,7 @@
 //! phone. For now the game is Enshrouded, with mods for its EML loader.
 
 pub mod auth;
+pub mod backups;
 pub mod eml;
 pub mod game;
 pub mod gamedir;

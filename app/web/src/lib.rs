@@ -1,6 +1,8 @@
-//! The page: set a PIN or log in, then list, toggle, delete and upload mods.
+//! The page: set a PIN or log in, then list, toggle, delete and upload mods,
+//! and make and look at save backups.
 
 mod api;
+mod backups;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -10,6 +12,7 @@ use modremote_core::{
 use wasm_bindgen::prelude::*;
 
 use crate::api::Failure;
+use crate::backups::{Backups, Place};
 
 /// A change to the mods, which resolves to a note on what it did.
 type Action = std::pin::Pin<Box<dyn Future<Output = Result<Option<String>, Failure>>>>;
@@ -282,7 +285,7 @@ fn PinInput(
     }
 }
 
-/// The mods, once logged in.
+/// The mods and the save backups, once logged in.
 #[component]
 fn Manager() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
@@ -291,6 +294,19 @@ fn Manager() -> impl IntoView {
     // Why the last poll failed, if it did, so the status may be out of date.
     let stale = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // Counts the changes made from this page.
+    let changes = RwSignal::new(0u32);
+
+    let place = RwSignal::new(Place::current());
+    let on_hash = window_event_listener(leptos::ev::hashchange, move |_| {
+        place.set(Place::current());
+    });
+    on_cleanup(move || on_hash.remove());
+    let on_mods = move || place.with(|p| *p == Place::Mods);
+    let backups_path = Memo::new(move |_| match place.get() {
+        Place::Backups(path) => path,
+        Place::Mods => Vec::new(),
+    });
 
     // The number of the latest fetch. An older one that finishes later
     // doesn't overwrite what a newer one found.
@@ -396,6 +412,8 @@ fn Manager() -> impl IntoView {
             // Draws the cards again, so a switch that was flipped shows the
             // mod's state even when the fetch failed.
             mods.update(|_| {});
+            // Even a failed one may have left a backup.
+            changes.update(|n| *n += 1);
             busy.set(false);
             match result {
                 // The change's own error says more than the fetch's, which
@@ -427,75 +445,76 @@ fn Manager() -> impl IntoView {
     };
 
     view! {
-        {move || {
-            status
-                .get()
-                .map(|s| {
-                    view! {
-                        <StatusBar
-                            status=s
-                            stale=stale.get()
-                            locked=Signal::derive(locked)
-                            change=change
-                        />
-                    }
-                })
-        }}
+        <nav class="tabs">
+            <a href="#/" aria-current=move || on_mods().then_some("page")>"Mods"</a>
+            <a href="#/backups" aria-current=move || (!on_mods()).then_some("page")>"Backups"</a>
+        </nav>
 
-        <Show when=move || !no_game()>
-            <section class="upload">
-                <input
-                    type="file"
-                    id="zip"
-                    accept=".zip,application/zip"
-                    node_ref=file_input
-                    on:change=on_file
-                    prop:disabled=locked
+        <Show
+            when=on_mods
+            fallback=move || view! {
+                <Backups
+                    path=backups_path
+                    stale=stale
+                    running=Signal::derive(running)
+                    locked=Signal::derive(saves_locked)
+                    busy=busy
+                    dir=Signal::derive(backups_dir)
+                    changes=changes
+                    change=change
                 />
-                <label for="zip" class="button primary" class:disabled=locked>
-                    {move || if busy.get() { "Working…" } else { "Upload a mod zip" }}
-                </label>
-                <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
-            </section>
-        </Show>
-
-        <section class="saves">
-            <button
-                on:click=move |_| {
-                    let dir = backups_dir();
-                    change(Box::pin(api::back_up_saves(dir)))
-                }
-                prop:disabled=saves_locked
-            >
-                "Back up save games"
-            </button>
-            <p class="muted">
-                {move || {
-                    format!(
-                        "Copies the save games into a new folder on the PC, in {}, which is also done before EML is installed. Old backups are kept until you delete them.",
-                        backups_dir(),
-                    )
-                }}
-            </p>
-        </section>
-
-        <Show when=move || !no_game()>
-            {move || match mods.get() {
-                None => view! { <p class="muted">"Loading…"</p> }.into_any(),
-                Some(list) if list.is_empty() => view! {
-                    <p class="muted empty">"No mods installed yet."</p>
-                }
-                .into_any(),
-                Some(list) => view! {
-                    <ul class="mods">
-                        {list
-                            .into_iter()
-                            .map(|m| view! { <ModCard m=m locked=Signal::derive(locked) change=change /> })
-                            .collect_view()}
-                    </ul>
-                }
-                .into_any(),
+            }
+        >
+            {move || {
+                status
+                    .get()
+                    .map(|s| {
+                        view! {
+                            <StatusBar
+                                status=s
+                                stale=stale.get()
+                                locked=Signal::derive(locked)
+                                change=change
+                            />
+                        }
+                    })
             }}
+
+            <Show when=move || !no_game()>
+                <section class="upload">
+                    <input
+                        type="file"
+                        id="zip"
+                        accept=".zip,application/zip"
+                        node_ref=file_input
+                        on:change=on_file
+                        prop:disabled=locked
+                    />
+                    <label for="zip" class="button primary" class:disabled=locked>
+                        {move || if busy.get() { "Working…" } else { "Upload a mod zip" }}
+                    </label>
+                    <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
+                </section>
+            </Show>
+
+            <Show when=move || !no_game()>
+                {move || match mods.get() {
+                    None => view! { <p class="muted">"Loading…"</p> }.into_any(),
+                    Some(list) if list.is_empty() => view! {
+                        <p class="muted empty">"No mods installed yet."</p>
+                    }
+                    .into_any(),
+                    Some(list) => view! {
+                        <ul class="mods">
+                            {list
+                                .into_iter()
+                                .map(|m| view! { <ModCard m=m locked=Signal::derive(locked) change=change /> })
+                                .collect_view()}
+                        </ul>
+                    }
+                    .into_any(),
+                }}
+            </Show>
         </Show>
     }
 }

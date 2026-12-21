@@ -360,7 +360,7 @@ pub fn confirm(question: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Escapes a mod's folder name for a URL path segment.
+/// Escapes a file or folder name for a URL path segment or a query value.
 pub fn encode(segment: &str) -> String {
     let mut out = String::new();
     for b in segment.bytes() {
@@ -373,6 +373,27 @@ pub fn encode(segment: &str) -> String {
     out
 }
 
+/// Undoes [`encode`]. A `%` that no escape follows is kept as it is.
+pub fn decode(segment: &str) -> String {
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+    let bytes = segment.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +403,15 @@ mod tests {
         assert_eq!(encode("better_bags-2"), "better_bags-2");
         assert_eq!(encode("My Mod/1"), "My%20Mod%2F1");
         assert_eq!(encode("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn decodes_segments() {
+        for s in ["better_bags-2", "My Mod/1", "é", "100%", "%zz"] {
+            assert_eq!(decode(&encode(s)), s);
+        }
+        assert_eq!(decode("100%"), "100%");
+        assert_eq!(decode("%zz"), "%zz");
     }
 
     #[test]

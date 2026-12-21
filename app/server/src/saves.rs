@@ -162,9 +162,8 @@ impl Locations {
     }
 }
 
-/// `secs` since 1970 as a UTC time that sorts in order and can be in a
-/// file name, e.g. `2026-12-19_14-03-05Z`.
-fn utc(secs: u64) -> String {
+/// The year, month, day, hour, minute and second in UTC, `secs` since 1970.
+pub fn utc_parts(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
     let (days, secs) = (secs / 86400, secs % 86400);
     // Howard Hinnant's civil_from_days, for days since 1970-01-01.
     let z = days + 719_468;
@@ -176,13 +175,21 @@ fn utc(secs: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}_{:02}-{:02}-{:02}Z",
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60
-    )
+    (year, month, day, secs / 3600, secs / 60 % 60, secs % 60)
 }
+
+/// `secs` since 1970 as a UTC time that sorts in order and can be in a
+/// file name, e.g. `2026-12-19_14-03-05Z`.
+fn utc(secs: u64) -> String {
+    let (year, month, day, h, m, s) = utc_parts(secs);
+    format!("{year:04}-{month:02}-{day:02}_{h:02}-{m:02}-{s:02}Z")
+}
+
+/// What the names of backups start with.
+pub const BACKUP_PREFIX: &str = "saves-";
+/// Goes before a backup's name while it's being copied. A backup cut short,
+/// e.g. by a power cut, keeps it, so it can't be taken for a complete one.
+const PARTIAL_PREFIX: &str = ".partial-";
 
 /// A saves backup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,7 +203,8 @@ pub struct Backup {
 
 /// Copies every save folder in `locations` into a new folder in
 /// `backups_dir` and returns it, or `None` if there was no save folder to
-/// copy. A backup that fails partway is removed.
+/// copy. It gets its name, `saves-<time>`, only once it is complete. A
+/// backup that fails partway is removed.
 ///
 /// Steam Cloud's copies are best-effort once one of the game's own save
 /// folders has been copied: one that can't be copied, e.g. another Steam
@@ -215,24 +223,34 @@ pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<Backu
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let time = utc(secs);
-    let mut dest = backups_dir.join(format!("saves-{time}"));
+    let mut name = format!("{BACKUP_PREFIX}{time}");
     let mut n = 1;
     // create_dir, not create_dir_all, so that two backups in the same
     // second can't share a folder.
-    loop {
-        match fs::create_dir(&dest) {
-            Ok(()) => break,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                dest = backups_dir.join(format!("saves-{time}-{n}"));
-                n += 1;
+    let (partial, dest) = loop {
+        let partial = backups_dir.join(format!("{PARTIAL_PREFIX}{name}"));
+        let dest = backups_dir.join(&name);
+        if !dest.exists() {
+            match fs::create_dir(&partial) {
+                Ok(()) => break (partial, dest),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("creating {}", partial.display()));
+                }
             }
-            Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
         }
-    }
-    match copy_sources(&sources, &dest) {
+        name = format!("{BACKUP_PREFIX}{time}-{n}");
+        n += 1;
+    };
+    let result = copy_sources(&sources, &partial).and_then(|skipped| {
+        crate::mods::rename(&partial, &dest)
+            .with_context(|| format!("renaming {} to {}", partial.display(), dest.display()))?;
+        Ok(skipped)
+    });
+    match result {
         Ok(skipped) => Ok(Some(Backup { dir: dest, skipped })),
         Err(e) => {
-            let _ = fs::remove_dir_all(&dest);
+            let _ = fs::remove_dir_all(&partial);
             Err(e)
         }
     }
@@ -342,6 +360,17 @@ pub(crate) mod tests {
         let again = back_up(&locations, &backups).unwrap().unwrap().dir;
         assert_ne!(again, dest);
         assert!(again.join("saved-games/3ad85aea").is_file());
+
+        // Both were renamed once they were complete.
+        let names: Vec<_> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(
+            names.iter().all(|n| n.starts_with(BACKUP_PREFIX)),
+            "{names:?}"
+        );
     }
 
     #[test]
