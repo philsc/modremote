@@ -81,7 +81,11 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   settings file named after the mod's `.asi` file, e.g. one the mod wrote
   when it ran, doesn't stop the upload: it's kept, and is part of the mod
   from then on, also if the zip has no such file, so deleting the mod
-  deletes it.
+  deletes it. The other exception is replacing a mod you put there by hand:
+  Mod Remote can't know which files were its, so files the new version also
+  has are replaced (settings files are kept) and are part of the mod from
+  then on. The page names them. A file named after another mod's `.asi` file
+  still stops the upload.
 - **What was installed** is recorded in `<game>/.modremote-asi/`, so that
   deleting the mod deletes its files. An ASI mod you put there by hand
   is listed too, by its `.asi` file; deleting it deletes just that file.

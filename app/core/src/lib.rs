@@ -220,6 +220,11 @@ pub struct InstallResult {
     /// removed, by their paths in the game's folder.
     #[serde(default)]
     pub kept_settings: Vec<String>,
+    /// The other files that were replaced along with an ASI mod installed
+    /// by hand, by their paths in the game's folder. It isn't known whether
+    /// they were that mod's.
+    #[serde(default)]
+    pub replaced_files: Vec<String>,
 }
 
 /// The body of every failed API request.

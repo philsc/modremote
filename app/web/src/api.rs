@@ -277,6 +277,12 @@ fn upload_note(r: &InstallResult) -> String {
     if !r.replaced.is_empty() {
         note.push_str(&format!(" Replaced {}.", r.replaced.join(", ")));
     }
+    if !r.replaced_files.is_empty() {
+        note.push_str(&format!(
+            " Also replaced {}, which may have been another mod's; the old files are in mods-backup.",
+            r.replaced_files.join(", ")
+        ));
+    }
     if !r.kept_settings.is_empty() {
         note.push_str(&format!(
             " Kept your settings in {}{}.",
@@ -465,6 +471,7 @@ mod tests {
             replaced: vec!["Example".into()],
             left_out: (1..=7).map(|n| format!("f{n}")).collect(),
             kept_settings: vec!["Scripts/Example.ini".into()],
+            replaced_files: Vec::new(),
         };
         assert_eq!(
             upload_note(&r),
@@ -478,6 +485,16 @@ mod tests {
         assert_eq!(
             upload_note(&r),
             "Installed Example. Kept your settings in Scripts/Example.ini."
+        );
+        let r = InstallResult {
+            replaced: vec!["Example".into()],
+            kept_settings: Vec::new(),
+            replaced_files: vec!["Scripts/shared.dll".into()],
+            ..r
+        };
+        assert_eq!(
+            upload_note(&r),
+            "Installed Example. Replaced Example. Also replaced Scripts/shared.dll, which may have been another mod's; the old files are in mods-backup."
         );
     }
 

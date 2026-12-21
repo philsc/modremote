@@ -146,6 +146,7 @@ fn install_from(
         replaced: Vec::new(),
         left_out,
         kept_settings: Vec::new(),
+        replaced_files: Vec::new(),
     };
     for (id, dir) in mods {
         let (old, all_disabled) = existing

@@ -180,13 +180,18 @@ fn is_settings(rel: &str) -> bool {
         .is_some_and(|(_, ext)| SETTINGS.contains(&ext))
 }
 
+/// Whether the file `rel`, without its extension, is named like one of
+/// `stems`, `.asi` files' names without the extension, in lower case.
+fn is_named_after(rel: &str, stems: &HashSet<String>) -> bool {
+    file_name(rel)
+        .rsplit_once('.')
+        .is_some_and(|(name, _)| stems.contains(&name.to_lowercase()))
+}
+
 /// Whether `rel` is a settings file named after one of the `.asi` files
 /// whose names without the extension, in lower case, are `stems`.
 fn is_settings_of(rel: &str, stems: &HashSet<String>) -> bool {
-    is_settings(rel)
-        && file_name(rel)
-            .rsplit_once('.')
-            .is_some_and(|(name, _)| stems.contains(&name.to_lowercase()))
+    is_settings(rel) && is_named_after(rel, stems)
 }
 
 /// The enabled name of an `.asi` or `.asi.disabled` file, and whether it's
@@ -374,9 +379,11 @@ pub fn find(game: &Game, id: &str) -> Result<AsiMod> {
         .ok_or_else(|| anyhow!("there is no ASI mod {id:?}"))
 }
 
-/// Renames the mod's `.asi` files to `.asi.disabled`, or back.
+/// Renames the mod's `.asi` files to `.asi.disabled`, or back: all of them,
+/// or none if one can't be.
 pub fn set_enabled(game: &Game, id: &str, enable: bool) -> Result<()> {
     let m = find(game, id)?;
+    let mut renames = Vec::new();
     for (rel, on) in &m.plugins {
         if *on == enable {
             continue;
@@ -390,8 +397,29 @@ pub fn set_enabled(game: &Game, id: &str, enable: bool) -> Result<()> {
         if to.exists() {
             bail!("{} already exists", to.display());
         }
-        mods::rename(&from, &to)
-            .with_context(|| format!("renaming {} to {}", from.display(), to.display()))?;
+        renames.push((from, to));
+    }
+    rename_all(&renames)
+}
+
+/// Renames each file. If one can't be, e.g. because it's in use on Windows,
+/// those before it get their old names back.
+fn rename_all(renames: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (i, (from, to)) in renames.iter().enumerate() {
+        let Err(e) = mods::rename(from, to) else {
+            continue;
+        };
+        let mut e = anyhow::Error::from(e).context(format!(
+            "renaming {} to {}",
+            from.display(),
+            to.display()
+        ));
+        for (from, to) in renames[..i].iter().rev() {
+            if mods::rename(to, from).is_err() {
+                e = e.context(format!("{} is now {}", from.display(), to.display()));
+            }
+        }
+        return Err(e);
     }
     Ok(())
 }
@@ -722,7 +750,9 @@ fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Car
 /// disabled if the old one was. A file that's already there and isn't the
 /// old mod's is never overwritten: a settings file named after one of the
 /// `.asi` files stays and becomes the mod's, also if the zip doesn't have
-/// it, and any other is refused.
+/// it, and any other is refused. If the old copy was installed by hand, it
+/// isn't known which files are its, so any where the new one's go are taken
+/// to be, unless they're named after another mod's `.asi` file.
 pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResult, InstallError> {
     let layout = layout(game, staging)?;
     let plugins: Vec<&str> = layout
@@ -764,7 +794,8 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         }
     }
     // Without a record, only the old mod's .asi files are known to be its,
-    // but files where the new one's go are taken to be its too.
+    // but files where the new one's go are taken to be its too, unless they
+    // look like another mod's.
     let by_hand = old.iter().any(|m| m.record.is_none());
     let recorded: HashMap<String, &str> = old
         .iter()
@@ -785,6 +816,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         }
     }
     let mut kept = Vec::new();
+    let mut taken_over = Vec::new();
     for rel in targets {
         let dest = path_in(&game.root, rel);
         let there = dest.exists() || (is_plugin(rel) && off(&dest).exists());
@@ -811,7 +843,20 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         match owners.get(&rel.to_ascii_lowercase()) {
             // The old copy's; other mods' were refused above.
             Some(_) => {}
-            None if by_hand => old_files.push(rel.to_owned()),
+            None if by_hand => {
+                let other = others.iter().find(|m| {
+                    let stems = m.plugins.iter().map(|(p, _)| stem(p).to_lowercase());
+                    is_named_after(rel, &stems.collect())
+                });
+                if let Some(other) = other {
+                    return Err(InstallError::Invalid(anyhow!(
+                        "{rel} is already in the game's folder and is named after the ASI mod {}, so it's left alone and nothing was installed",
+                        other.name
+                    )));
+                }
+                old_files.push(rel.to_owned());
+                taken_over.push(rel.to_owned());
+            }
             // The mod wrote it itself when it ran, or it's left from a copy
             // installed by hand. It's kept below.
             None if dest.is_file() && is_settings_of(rel, &stems) => {
@@ -909,6 +954,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         }
     }
     let is_kept = |rel: &str| kept.iter().any(|k| k.eq_ignore_ascii_case(rel));
+    taken_over.retain(|rel| !is_kept(rel) && !is_carried_to(rel));
     // Off if every .asi file there is off. A missing one says nothing, so a
     // mod uploaded again to bring it back is on.
     let mut old_plugins = old.iter().flat_map(|m| &m.plugins).peekable();
@@ -980,6 +1026,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         replaced: old.iter().map(|m| m.name.clone()).collect(),
         left_out: layout.left_out,
         kept_settings: kept,
+        replaced_files: taken_over,
     })
 }
 
@@ -1433,6 +1480,31 @@ mod tests {
     }
 
     #[test]
+    fn turns_off_all_asi_files_or_none() {
+        let (_tmp, game) = game();
+        let files = &[("Scripts/A.asi", "MZ a"), ("Scripts/B.asi", "MZ b")];
+        upload(&game, files, false).unwrap();
+        fs::write(game.root.join("Scripts/B.asi.disabled"), "old").unwrap();
+        let e = set_enabled(&game, "a", false).unwrap_err();
+        assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+        assert_eq!(read(&game, "Scripts/A.asi"), "MZ a");
+        assert_eq!(read(&game, "Scripts/B.asi"), "MZ b");
+        assert!(!exists(&game, "Scripts/A.asi.disabled"));
+    }
+
+    #[test]
+    fn a_failed_rename_undoes_those_before_it() {
+        let (_tmp, game) = game();
+        let path = |name: &str| game.root.join(name);
+        fs::write(path("a"), "a").unwrap();
+        let renames = [(path("a"), path("a2")), (path("missing"), path("b2"))];
+        let e = format!("{:#}", rename_all(&renames).unwrap_err());
+        assert!(e.contains("missing"), "{e}");
+        assert_eq!(read(&game, "a"), "a");
+        assert!(!exists(&game, "a2"));
+    }
+
+    #[test]
     fn lists_and_deletes_mods_installed_by_hand() {
         let (_tmp, game) = game();
         fs::create_dir_all(game.root.join("Scripts/sub")).unwrap();
@@ -1536,12 +1608,41 @@ mod tests {
         ));
         let r = upload(&game, v2, true).unwrap();
         assert_eq!(r.kept_settings, ["Scripts/ExampleMod.ini"]);
+        assert_eq!(r.replaced_files, ["Scripts/ExampleMod.dat"]);
         assert_eq!(read(&game, "Scripts/ExampleMod.asi"), "MZ v2");
         assert_eq!(read(&game, "Scripts/ExampleMod.ini"), "speed=5");
         assert_eq!(read(&game, "Scripts/ExampleMod.dat"), "new data");
         // It has a record now.
         delete(&game, "examplemod").unwrap();
         assert!(!exists(&game, "Scripts/ExampleMod.ini"));
+    }
+
+    #[test]
+    fn replacing_a_mod_installed_by_hand_leaves_other_mods_files() {
+        let (_tmp, game) = game();
+        fs::create_dir_all(game.root.join("Scripts")).unwrap();
+        for name in ["Mod.asi", "Other.asi", "Other.ini", "other.dat"] {
+            fs::write(game.root.join("Scripts").join(name), "by hand").unwrap();
+        }
+        for theirs in ["Scripts/Other.ini", "Scripts/other.dat"] {
+            let files = &[("Scripts/Mod.asi", "MZ v2"), (theirs, "new")];
+            let e = invalid(upload(&game, files, true));
+            assert!(e.contains("named after the ASI mod Other"), "{e}");
+            assert_eq!(read(&game, "Scripts/Mod.asi"), "by hand");
+            assert_eq!(read(&game, theirs), "by hand");
+        }
+
+        // Whose another file is isn't known, so it's named.
+        fs::write(game.root.join("Scripts/shared.dll"), "by hand").unwrap();
+        let files = &[("Scripts/Mod.asi", "MZ v2"), ("Scripts/shared.dll", "new")];
+        let r = upload(&game, files, true).unwrap();
+        assert_eq!(r.replaced_files, ["Scripts/shared.dll"]);
+        assert_eq!(read(&game, "Scripts/shared.dll"), "new");
+        // It's the mod's now, which an update doesn't have to say.
+        let r = upload(&game, files, true).unwrap();
+        assert!(r.replaced_files.is_empty());
+        delete(&game, "mod").unwrap();
+        assert_eq!(read(&game, "Scripts/Other.ini"), "by hand");
     }
 
     #[test]
