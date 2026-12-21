@@ -75,7 +75,10 @@ Every one of these that exists is copied:
 
 While a backup is being copied, its folder is called
 `.partial-saves-<UTC time>/`. One that keeps that name was cut short, e.g. by
-the PC losing power, and can be deleted.
+the PC losing power, and can be deleted. The exception is when the page and
+the log say that the copy was kept because it couldn't be renamed, e.g.
+because another program had a file in it open. That copy is complete: remove
+`.partial-` from its name to use it as a backup.
 
 The **Backups** tab lists the complete backups, newest first. Folders open,
 files download, and **Download zip** gets a whole backup, without any empty

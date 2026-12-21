@@ -10,9 +10,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 /// Enshrouded's Steam app id, which names its folders in Steam's userdata
 /// and Proton's compatdata.
@@ -190,6 +190,10 @@ pub const BACKUP_PREFIX: &str = "saves-";
 /// Goes before a backup's name while it's being copied. A backup cut short,
 /// e.g. by a power cut, keeps it, so it can't be taken for a complete one.
 const PARTIAL_PREFIX: &str = ".partial-";
+/// How long to keep trying to give a complete backup its name. Saves can be
+/// hundreds of MB, so on Windows, Defender may still be scanning the copy
+/// for longer than after a mod's install.
+const RENAME_LIMIT: Duration = Duration::from_secs(30);
 
 /// A saves backup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,7 +212,8 @@ pub struct Backup {
 /// Copies every save folder in `locations` into a new folder in
 /// `backups_dir` and returns it, or `None` if there was no save folder to
 /// copy. It gets its name, `saves-<time>`, only once it is complete. A
-/// backup that fails partway is removed.
+/// backup that fails partway is removed. If only giving it its name fails,
+/// the copy is complete, so it's kept and the error says where it is.
 ///
 /// Steam Cloud's copies are best-effort once one of the game's own save
 /// folders has been copied: one that can't be copied, e.g. another Steam
@@ -255,28 +260,36 @@ pub fn back_up(
         name = format!("{BACKUP_PREFIX}{time}-{n}");
         n += 1;
     };
-    let result = copy_sources(&sources, &partial).and_then(|skipped| {
+    let copied = copy_sources(&sources, &partial).and_then(|skipped| {
         let game_started = running();
         if game_started {
             let file = partial.join(GAME_STARTED_FILE);
             fs::write(&file, GAME_STARTED_NOTE)
                 .with_context(|| format!("writing {}", file.display()))?;
         }
-        crate::mods::rename(&partial, &dest)
-            .with_context(|| format!("renaming {} to {}", partial.display(), dest.display()))?;
-        Ok(Backup {
-            dir: dest,
-            skipped,
-            game_started,
-        })
+        Ok((skipped, game_started))
     });
-    match result {
-        Ok(backup) => Ok(Some(backup)),
+    let (skipped, game_started) = match copied {
+        Ok(copied) => copied,
         Err(e) => {
             let _ = fs::remove_dir_all(&partial);
-            Err(e)
+            return Err(e);
         }
+    };
+    if let Err(e) = crate::mods::rename_within(&partial, &dest, RENAME_LIMIT) {
+        let e = anyhow!(
+            "the save games were copied to {}, but it couldn't be renamed to {name}: {e}. The copy was kept; rename it by hand to use it as a backup",
+            partial.display()
+        );
+        // The folder looks like one cut short, so the log says otherwise.
+        crate::log::info(format!("{e:#}"));
+        return Err(e);
     }
+    Ok(Some(Backup {
+        dir: dest,
+        skipped,
+        game_started,
+    }))
 }
 
 /// The file in a backup that lists the Steam Cloud copies left out of it.
@@ -426,6 +439,33 @@ pub(crate) mod tests {
         assert!(marked.game_started);
         assert!(marked.dir.join("saved-games/3ad85aea").is_file());
         assert!(marked.dir.join(GAME_STARTED_FILE).is_file());
+    }
+
+    /// On Windows this would keep trying for `RENAME_LIMIT`.
+    #[cfg(unix)]
+    #[test]
+    fn a_complete_copy_that_cant_be_renamed_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let locations = fake_saves(tmp.path());
+        let backups = tmp.path().join("save-backups");
+        // Once the saves are copied, a folder that isn't empty takes the
+        // backup's name.
+        let partial = std::cell::OnceCell::new();
+        let running = || {
+            let dir = fs::read_dir(&backups).unwrap().next().unwrap().unwrap();
+            let name = dir.file_name().into_string().unwrap();
+            let dest = backups.join(name.strip_prefix(PARTIAL_PREFIX).unwrap());
+            fs::create_dir_all(dest.join("in-the-way")).unwrap();
+            partial.set(dir.path()).unwrap();
+            false
+        };
+        let e = format!("{:#}", back_up(&locations, &backups, &running).unwrap_err());
+        let partial = partial.get().unwrap();
+        assert!(e.contains(&partial.display().to_string()), "{e}");
+        assert_eq!(
+            fs::read_to_string(partial.join("saved-games/3ad85aea")).unwrap(),
+            "world"
+        );
     }
 
     #[test]
