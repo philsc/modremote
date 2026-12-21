@@ -77,7 +77,9 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   made to be extracted into the game's folder, is refused. So is one with
   `.asi` files in the `Scripts` or `plugins` folders of different folders,
   e.g. `Fast/Scripts` and `Slow/Scripts`: they may be variants of the mod,
-  and the ASI loader would load all of them.
+  and the ASI loader would load all of them. A zip with neither folder is
+  refused too if its `.asi` files nearest the top are in different folders,
+  e.g. `Fast/Mod.asi` and `Slow/Mod.asi`.
 
 - **Never overwrites** a file that isn't the mod's own: the upload is
   refused instead, also if the file is another mod's and is missing. A

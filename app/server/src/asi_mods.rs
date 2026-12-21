@@ -570,7 +570,8 @@ fn is_dll_or_program(name: &str) -> bool {
 /// it's made for the game's own folder, where uploads don't put files. So is
 /// one whose `scripts` and `plugins` folders with `.asi` files are in
 /// different folders: those may be variants of the mod, and the loader would
-/// load all of them.
+/// load all of them. Without such folders, so is one whose `.asi` files
+/// nearest the top are in different folders: picking one would be a guess.
 fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let all = walk(staging)?;
     // Uses a folder that is already there, in whatever case it has.
@@ -647,6 +648,16 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             return Err(InstallError::Invalid(anyhow!("the zip has no .asi file")));
         };
         let base = &top[..top.len() - 1];
+        if let Some(other) = all
+            .iter()
+            .find(|p| p.len() == top.len() && is_plugin(&p.join("/")) && !p.starts_with(base))
+        {
+            return Err(InstallError::Invalid(anyhow!(
+                "the zip has both {} and {}, which may be different versions of the mod, so nothing was installed; upload a zip with just the one you want",
+                top.join("/"),
+                other.join("/")
+            )));
+        }
         let folder = target(DEFAULT_FOLDER);
         for parts in &all {
             let Some(rest) = parts.strip_prefix(base) else {
@@ -701,7 +712,7 @@ struct Carried {
 /// whose files go to `new`, would no longer read, because its `.asi` file of
 /// the same name goes into another folder. Only files named after the
 /// `.asi` file and next to it, that were changed since they were installed
-/// or that no upload installed.
+/// or that no upload installed. Never the loader's own settings.
 fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Carried>> {
     let old_files: Vec<String> = old.iter().flat_map(|m| m.files()).collect();
     let recorded: HashMap<String, &str> = old
@@ -734,6 +745,7 @@ fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Car
             for name in files_in(&dir)? {
                 let (from, to) = (join(folder, &name), join(to, &name));
                 if !is_settings_of(&name, &stems)
+                    || is_loader_settings(&name)
                     || new.iter().any(|rel| rel.eq_ignore_ascii_case(&from))
                     || carried.iter().any(|c| {
                         c.from.eq_ignore_ascii_case(&from) || c.to.eq_ignore_ascii_case(&to)
@@ -1803,6 +1815,19 @@ mod tests {
     }
 
     #[test]
+    fn the_loaders_settings_dont_go_along() {
+        for (asi, ini) in [("Global.asi", "global.ini"), ("dinput8.asi", "dinput8.ini")] {
+            let (_tmp, game) = game();
+            fs::write(game.root.join(asi), "MZ by hand").unwrap();
+            fs::write(game.root.join(ini), "loader").unwrap();
+            let r = upload(&game, &[(asi, "MZ v2")], true).unwrap();
+            assert!(r.kept_settings.is_empty(), "{:?}", r.kept_settings);
+            assert_eq!(read(&game, ini), "loader");
+            assert!(!exists(&game, &format!("Scripts/{ini}")));
+        }
+    }
+
+    #[test]
     fn settings_dont_go_along_over_another_mods() {
         let (_tmp, game) = game();
         let other = &[("Scripts/Other.asi", "MZ"), ("Scripts/Mod.ini", "theirs")];
@@ -2024,6 +2049,27 @@ mod tests {
         upload(&game, files, false).unwrap();
         assert!(exists(&game, "Scripts/A.asi"));
         assert!(exists(&game, "plugins/B.asi"));
+    }
+
+    #[test]
+    fn refuses_bare_variants_in_separate_folders() {
+        let (_tmp, game) = game();
+        for (a, b) in [
+            ("Fast/Mod.asi", "Slow/Mod.asi"),
+            ("2x/Bag2x.asi", "10x/Bag10x.asi"),
+            ("m/Fast/Mod.asi", "m/Slow/Mod.asi"),
+        ] {
+            let e = invalid(upload(&game, &[(a, "MZ"), (b, "MZ")], false));
+            assert!(e.contains("different versions of the mod"), "{e}");
+            assert!(e.contains(a) && e.contains(b), "{e}");
+            assert!(list(&game).unwrap().is_empty());
+            assert!(!exists(&game, "Scripts"));
+        }
+        // Next to each other they're one mod's.
+        let files = &[("m/A.asi", "MZ"), ("m/B.asi", "MZ")];
+        upload(&game, files, false).unwrap();
+        assert!(exists(&game, "Scripts/A.asi"));
+        assert!(exists(&game, "Scripts/B.asi"));
     }
 
     #[test]
