@@ -12,12 +12,13 @@ use axum::routing::{delete, get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use modremote_core::{
-    ApiError, EmlInstallResult, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo,
-    PinRequest, SavesBackupResult, Session, Status, valid_pin,
+    ApiError, BackupEntry, EmlInstallResult, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES,
+    MIN_PIN_LEN, ModInfo, PinRequest, SavesBackupResult, Session, Status, valid_pin,
 };
 use serde::Deserialize;
 
 use crate::auth::{Auth, LoginError, SetupError};
+use crate::backups::{self, OpenError};
 use crate::eml;
 use crate::install::{self, InstallError};
 use crate::mods::Game;
@@ -81,6 +82,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}", delete(delete_mod))
         .route("/api/eml/install", post(install_eml))
         .route("/api/saves/backup", post(back_up_saves))
+        .route("/api/backups", get(list_backups))
+        .route("/api/backups/file", get(download_backup_file))
+        .route("/api/backups/zip", get(download_backup_zip))
         .route(
             "/api/upload",
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
@@ -687,7 +691,8 @@ async fn install_eml(
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
             let game = state.game.as_ref().expect("checked by require_stopped");
-            let back_up_saves = || saves::back_up(&state.saves, &state.save_backups_dir);
+            let back_up_saves =
+                || saves::back_up(&state.saves, &state.save_backups_dir, &state.game_running);
             eml::install(
                 game,
                 &state.eml,
@@ -726,9 +731,13 @@ async fn install_eml(
         Err(eml::InstallError::Running { saves_backup }) => Err(AppError::new(
             StatusCode::CONFLICT,
             match saves_backup {
+                Some(b) if b.game_started => format!(
+                    "{MODS_RUNNING} It started while the save games were being backed up to {}, so the backup may hold a half-written save.",
+                    b.dir.display()
+                ),
                 Some(b) => format!(
                     "{MODS_RUNNING} The save games were backed up to {} first.",
-                    b.display()
+                    b.dir.display()
                 ),
                 None => MODS_RUNNING.to_owned(),
             },
@@ -752,20 +761,18 @@ async fn back_up_saves(
     require_login(&state, &headers)?;
     let changes = state.changes.clone().lock_owned().await;
     refuse_while_running(&state, SAVES_RUNNING).await?;
-    let (backup, started) = {
+    let backup = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
-            let backup = saves::back_up(&state.saves, &state.save_backups_dir)?;
-            // The copy can take a while, and a game that started during
-            // it may have been in the middle of writing a save.
-            let started = backup.is_some() && (state.game_running)();
-            anyhow::Ok((backup, started))
+            saves::back_up(&state.saves, &state.save_backups_dir, &state.game_running)
         })
         .await
         .map_err(anyhow::Error::from)??
     };
-    if let (Some(b), true) = (&backup, started) {
+    if let Some(b) = &backup
+        && b.game_started
+    {
         return Err(AppError::new(
             StatusCode::CONFLICT,
             format!(
@@ -779,6 +786,115 @@ async fn back_up_saves(
         None => (None, Vec::new()),
     };
     Ok(Json(SavesBackupResult { backup, skipped }))
+}
+
+impl From<OpenError> for AppError {
+    fn from(e: OpenError) -> Self {
+        match e {
+            OpenError::NotFound => AppError::new(
+                StatusCode::NOT_FOUND,
+                "that isn't in the save backups; it may have been deleted on the PC",
+            ),
+            OpenError::Other(e) => e.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BackupsQuery {
+    /// The names on the way from the backups folder, joined with `/`.
+    /// Empty for the backups folder itself.
+    #[serde(default)]
+    path: String,
+}
+
+/// Lists a folder in the save backups. Reading them is fine while the game
+/// runs or a change is under way: a backup only shows once it's complete.
+async fn list_backups(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<BackupsQuery>,
+) -> ApiResult<Json<Vec<BackupEntry>>> {
+    require_login(&state, &headers)?;
+    // Adding up the folders' sizes reads all of them.
+    let entries =
+        tokio::task::spawn_blocking(move || backups::list(&state.save_backups_dir, &query.path))
+            .await
+            .map_err(anyhow::Error::from)??;
+    Ok(Json(entries))
+}
+
+/// Sends a file in the save backups.
+async fn download_backup_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<BackupsQuery>,
+) -> ApiResult<Response> {
+    require_login(&state, &headers)?;
+    let file = tokio::task::spawn_blocking(move || {
+        backups::open_file(&state.save_backups_dir, &query.path)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    let mut resp = download(&file.name, "application/octet-stream", file.body);
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, file.len.into());
+    Ok(resp)
+}
+
+/// Sends a whole backup as a zip.
+async fn download_backup_zip(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<BackupsQuery>,
+) -> ApiResult<Response> {
+    require_login(&state, &headers)?;
+    let name = format!("{}.zip", query.path);
+    let body =
+        tokio::task::spawn_blocking(move || backups::zip(&state.save_backups_dir, &query.path))
+            .await
+            .map_err(anyhow::Error::from)??;
+    Ok(download(&name, "application/zip", body))
+}
+
+/// An answer the browser saves as `name` and never shows as a page, which
+/// would run as part of this one.
+fn download(name: &str, content_type: &'static str, body: axum::body::Body) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (header::CONTENT_DISPOSITION, attachment(name)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// A `Content-Disposition` with `name` in full as RFC 6266's `filename*`,
+/// and in plain ASCII for what doesn't know that.
+fn attachment(name: &str) -> HeaderValue {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_. ()".contains(c);
+    let ascii: String = name
+        .chars()
+        .map(|c| if plain(c) { c } else { '_' })
+        .collect();
+    let mut full = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            full.push(b as char);
+        } else {
+            full.push_str(&format!("%{b:02X}"));
+        }
+    }
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{ascii}\"; filename*=UTF-8''{full}"
+    ))
+    .expect("only ASCII")
 }
 
 #[cfg(test)]
@@ -1824,6 +1940,105 @@ mod tests {
         assert!(
             e.error.contains(&*dirs[0].path().display().to_string()),
             "{body}"
+        );
+
+        // The backup stays marked once the message is gone.
+        let (status, _, body) = h.send(PHONE, with(&c, get("/api/backups"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: Vec<BackupEntry> = serde_json::from_str(&body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].game_started);
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::get(uri).body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lists_and_downloads_backups() {
+        // Browsing works while the game runs, unlike backing up.
+        let h = harness(|| true);
+        let cookie = h.log_in().await;
+        let (status, _, body) = h.send(PHONE, with(&cookie, get("/api/backups"))).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
+
+        let dir = saves::back_up(&h.state.saves, &h.state.save_backups_dir, &|| false)
+            .unwrap()
+            .unwrap()
+            .dir;
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let (status, _, body) = h.send(PHONE, with(&cookie, get("/api/backups"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: Vec<BackupEntry> = serde_json::from_str(&body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, name);
+
+        let (status, headers, body) = h
+            .send(
+                PHONE,
+                with(
+                    &cookie,
+                    get(&format!(
+                        "/api/backups/file?path={name}%2Fsaved-games%2F3ad85aea"
+                    )),
+                ),
+            )
+            .await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "world"));
+        assert_eq!(headers[header::CONTENT_LENGTH], "5");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"3ad85aea\"; filename*=UTF-8''3ad85aea"
+        );
+
+        let (status, headers, body) = h
+            .send(
+                PHONE,
+                with(&cookie, get(&format!("/api/backups/zip?path={name}"))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
+        assert!(
+            headers[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .contains(&format!("filename=\"{name}.zip\""))
+        );
+        assert!(body.starts_with("PK"));
+    }
+
+    #[tokio::test]
+    async fn backups_need_a_login_and_stay_in_their_folder() {
+        let h = harness(|| false);
+        let cookie = h.log_in().await;
+        saves::back_up(&h.state.saves, &h.state.save_backups_dir, &|| false).unwrap();
+        for uri in [
+            "/api/backups",
+            "/api/backups/file?path=x",
+            "/api/backups/zip?path=x",
+        ] {
+            let (status, _, _) = h.send(PHONE, get(uri)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        for uri in [
+            "/api/backups?path=..",
+            "/api/backups/file?path=..%2Fconfig.json",
+            "/api/backups/zip?path=..",
+            "/api/backups/zip",
+        ] {
+            let (status, _, body) = h.send(PHONE, with(&cookie, get(uri))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+    }
+
+    #[test]
+    fn attachments_name_any_file() {
+        assert_eq!(
+            attachment("a \"b\"\r\n\u{e9}.txt"),
+            "attachment; filename=\"a _b____.txt\"; filename*=UTF-8''a%20%22b%22%0D%0A%C3%A9.txt"
         );
     }
 }

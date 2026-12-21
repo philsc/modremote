@@ -9,6 +9,7 @@ the PC and serves a page on your home network. From that page you can:
 - turn mods on and off
 - upload a mod zip (e.g. downloaded from Nexus Mods on the phone)
 - delete mods
+- back up the save games, and look through and download the backups
 
 It works with mods for [EML](https://brabb3l.github.io/kfc-parser/eml/), the
 Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
@@ -44,15 +45,17 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
 
 ### Backing up save games
 
-Before EML is installed, and whenever you press **Back up save games**, the
-save games are copied into a new folder,
+Before EML is installed, and whenever you press **Back up save games** on the
+**Backups** tab, the save games are copied into a new folder,
 `saves-<UTC time>/` in `%LOCALAPPDATA%\modremote-save-backups` (on Linux,
 `~/.local/share/modremote-save-backups`), or in `save-backups` in the
 `--config-dir` folder if one is given. That folder survives uninstalling
 the game, which deletes the game's folder, and uninstalling Mod Remote, and
 a roaming Windows profile doesn't sync it. Nothing deletes old
 backups, so delete them once you don't need them. It's refused while
-Enshrouded runs, since the game could be writing its saves.
+Enshrouded runs, since the game could be writing its saves. If the game
+starts during the copy, the backup is kept, but it may hold a half-written
+save: `game-started.txt` in it says so, and the **Backups** tab marks it.
 
 Every one of these that exists is copied:
 
@@ -69,6 +72,19 @@ Every one of these that exists is copied:
   syncs) is left out instead of failing the backup, and listed with the
   reason in the backup's `skipped.txt` and the log. The page names the
   copies left out.
+
+While a backup is being copied, its folder is called
+`.partial-saves-<UTC time>/`. One that keeps that name was cut short, e.g. by
+the PC losing power, and can be deleted. The exception is when the page and
+the log say that the copy was kept because it couldn't be renamed, e.g.
+because another program had a file in it open. That copy is complete: remove
+`.partial-` from its name to use it as a backup.
+
+The **Backups** tab lists the complete backups, newest first. Folders open,
+files download, and **Download zip** gets a whole backup, without any empty
+folders. That works while the game runs too. **Refresh** loads the listing
+again, e.g. after the PC couldn't be reached. The page can't delete or
+restore a backup.
 
 To restore, quit the game and Steam, and copy a folder's contents back.
 
@@ -272,6 +288,8 @@ Layout:
   - `mods.rs`: listing, turning mods on and off, deleting.
   - `install.rs`: installing from zips.
   - `auth.rs`: the PIN and sessions.
+  - `saves.rs`: backing up the save games.
+  - `backups.rs`: listing and downloading the backups.
   - `gamedir.rs`: finding the game through Steam.
   - `game.rs`: checking whether the game is running.
 - `app/web`: the page, in Leptos (client-side rendered), compiled to

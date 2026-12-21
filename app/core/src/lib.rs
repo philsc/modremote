@@ -136,6 +136,22 @@ pub struct SavesBackupResult {
     pub skipped: Vec<String>,
 }
 
+/// A file or folder in the save backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupEntry {
+    pub name: String,
+    pub is_dir: bool,
+    /// When it last changed, in seconds since 1970, if that's known.
+    pub modified: Option<u64>,
+    /// In bytes; for a folder, of all the files in it. None if it couldn't
+    /// be told, e.g. because a folder can't be read.
+    pub size: Option<u64>,
+    /// For a whole backup, whether the game started while it was being
+    /// made, so that it may hold a half-written save.
+    #[serde(default)]
+    pub game_started: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinRequest {
     pub pin: String,

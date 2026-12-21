@@ -258,6 +258,135 @@ button:disabled,
   gap: 0.35rem;
 }
 
+.tabs {
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.tabs a {
+  padding: 0.5rem 1rem;
+  color: var(--muted);
+  text-decoration: none;
+  border-bottom: 3px solid transparent;
+  margin-bottom: -1px;
+}
+
+.tabs a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--accent);
+}
+
+/* A folder in the save backups, like a web server's index page. */
+.listing a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.listing a:hover,
+.listing a:focus-visible {
+  text-decoration: underline;
+}
+
+.crumbs,
+.listing td {
+  font-family: ui-monospace, monospace;
+}
+
+.listing .head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.crumbs {
+  font-size: 1rem;
+  margin: 0.5rem 0;
+  overflow-wrap: anywhere;
+}
+
+.crumbs .sep {
+  color: var(--muted);
+  font-weight: 400;
+  margin: 0 0.3rem;
+}
+
+.listing table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.listing th {
+  text-align: left;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.listing th,
+.listing td {
+  padding: 0.55rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: baseline;
+}
+
+.listing tbody tr:hover {
+  background: var(--card);
+}
+
+.listing .name {
+  overflow-wrap: anywhere;
+}
+
+.listing .name a {
+  display: block;
+}
+
+.listing .dir .name {
+  font-weight: 600;
+}
+
+.listing .name .warning {
+  display: block;
+  margin-top: 0.35rem;
+  font-family: system-ui, sans-serif;
+  font-size: 0.85rem;
+  font-weight: 400;
+}
+
+.listing .name .zip {
+  display: inline-block;
+  margin-top: 0.35rem;
+  font-family: system-ui, sans-serif;
+  font-size: 0.85rem;
+  font-weight: 400;
+}
+
+.listing td.mtime,
+.listing td.size {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.listing .size {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.listing .none {
+  color: var(--muted);
+  font-style: italic;
+}
+
+@media (max-width: 32rem) {
+  .listing table:not(.top) .mtime {
+    display: none;
+  }
+}
+
 .mods {
   list-style: none;
   margin: 0;

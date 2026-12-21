@@ -7,6 +7,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use modremote_core::ModInfo;
@@ -159,16 +160,22 @@ impl Game {
 /// sharing violation is tried again for about a second, as rustup and pip
 /// do.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    rename_within(from, to, Duration::from_secs(1))
+}
+
+/// Like [`rename`], but keeps trying for about `limit`.
+pub fn rename_within(from: &Path, to: &Path, limit: Duration) -> io::Result<()> {
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
     const BUSY: [i32; 3] = [5, 32, 33];
-    let mut tries = 0;
+    let start = Instant::now();
     loop {
         match fs::rename(from, to) {
             Err(e)
-                if cfg!(windows) && tries < 10 && BUSY.contains(&e.raw_os_error().unwrap_or(0)) =>
+                if cfg!(windows)
+                    && start.elapsed() < limit
+                    && BUSY.contains(&e.raw_os_error().unwrap_or(0)) =>
             {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(100));
             }
             result => return result,
         }

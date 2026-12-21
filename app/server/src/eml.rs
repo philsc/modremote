@@ -124,7 +124,7 @@ pub enum InstallError {
     /// The game was started while the download ran, so nothing was
     /// installed. Holds where the saves were backed up, if that happened
     /// before the game was noticed.
-    Running { saves_backup: Option<PathBuf> },
+    Running { saves_backup: Option<saves::Backup> },
     /// The download failed, or isn't the pinned file.
     Download(anyhow::Error),
     /// The PC couldn't do its part, e.g. write to the game's folder.
@@ -146,9 +146,9 @@ pub type BackUpSaves<'a> = &'a dyn Fn() -> Result<Option<saves::Backup>>;
 /// download can take minutes, `running` is asked again once it has been
 /// checked. Then, before anything in the game's folder changes, the save
 /// games are backed up with `back_up_saves`; if that fails, nothing is
-/// installed. Since the copy can take a while too, `running` is asked once
-/// more after it, and a running game then installs nothing but keeps the
-/// saves backup. Any failure after the saves were backed up says where
+/// installed. Since the copy can take a while too, a game that started
+/// during it, or that `running` finds after it, installs nothing but keeps
+/// the saves backup. Any failure after the saves were backed up says where
 /// they went. Like an upload, this uses
 /// [`Game::staging_dir`], so it must not run at the same time as one.
 pub fn install(
@@ -228,14 +228,16 @@ fn install_from(
     }
     let saves_backup =
         back_up_saves().context("backing up the save games failed, so EML wasn't installed")?;
+    // Even if the game has quit again, this backup isn't one to rely on.
+    if saves_backup.as_ref().is_some_and(|b| b.game_started) {
+        return Err(InstallError::Running { saves_backup });
+    }
     // The saves backup stays whatever happens next, so a failure says
     // where it is.
     replace_dbghelp(game, running, &new)
         .map(|backup| (backup, saves_backup.clone()))
         .map_err(|e| match (e, saves_backup) {
-            (InstallError::Running { .. }, saves_backup) => InstallError::Running {
-                saves_backup: saves_backup.map(|b| b.dir),
-            },
+            (InstallError::Running { .. }, saves_backup) => InstallError::Running { saves_backup },
             (InstallError::Other(e), Some(b)) => InstallError::Other(e.context(format!(
                 "EML wasn't installed, but the save games were backed up to {}",
                 b.dir.display()
@@ -482,6 +484,7 @@ pub(crate) mod tests {
         Some(saves::Backup {
             dir: PathBuf::from(dir),
             skipped: Vec::new(),
+            game_started: false,
         })
     }
 
@@ -500,6 +503,7 @@ pub(crate) mod tests {
             Ok(Some(saves::Backup {
                 dir: PathBuf::from("/backups/saves-1"),
                 skipped: vec!["steam-userdata-111".to_owned()],
+                game_started: false,
             }))
         };
 
@@ -751,12 +755,39 @@ pub(crate) mod tests {
         else {
             panic!("{e:?}");
         };
-        assert_eq!(b, Path::new("/backups/saves-1"));
+        assert_eq!(b.dir, Path::new("/backups/saves-1"));
         assert!(backed_up.get());
         assert_eq!(checks.get(), 2);
         assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ old");
         assert!(backups(&game).is_empty());
         assert!(!game.staging_dir().exists());
+    }
+
+    /// The game may have quit again by the time the backup is done.
+    #[test]
+    fn installs_nothing_after_a_saves_backup_the_game_started_during() {
+        let (_tmp, game) = game();
+        let back_up = || {
+            Ok(saves_at("/backups/saves-1").map(|b| saves::Backup {
+                game_started: true,
+                ..b
+            }))
+        };
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            fake_download,
+            &stopped,
+            &back_up,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, InstallError::Running { saves_backup: Some(b) } if b.game_started),
+            "{e:?}"
+        );
+        assert!(!game.root.join(DBGHELP).exists());
     }
 
     #[test]
