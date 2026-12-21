@@ -225,6 +225,11 @@ pub struct InstallResult {
     /// they were that mod's.
     #[serde(default)]
     pub replaced_files: Vec<String>,
+    /// The `.asi` files of a replaced ASI mod that the zip has none of the
+    /// same name for, so that they're only in `mods-backup/` now, by their
+    /// paths in the game's folder.
+    #[serde(default)]
+    pub removed_plugins: Vec<String>,
 }
 
 /// The body of every failed API request.
@@ -236,6 +241,11 @@ pub struct ApiError {
     /// install refused because another `dbghelp.dll` is there, that file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    /// The `.asi` files that replacing those mods removes, because the zip
+    /// has none of the same name. They may be another mod's main file, see
+    /// [`InstallResult::removed_plugins`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removes: Vec<String>,
 }
 
 /// Whether `pin` is acceptable as a new PIN: only digits,
@@ -300,6 +310,7 @@ mod tests {
         let e = ApiError {
             error: "x".into(),
             conflicts: vec![],
+            removes: vec![],
         };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"x"}"#);
         let back: ApiError = serde_json::from_str(r#"{"error":"x"}"#).unwrap();

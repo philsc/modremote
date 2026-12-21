@@ -231,6 +231,7 @@ impl AppError {
             ApiError {
                 error: error.into(),
                 conflicts: Vec::new(),
+                removes: Vec::new(),
             },
         )
     }
@@ -743,11 +744,12 @@ async fn upload(
     .map_err(anyhow::Error::from)?;
     match result {
         Ok(r) => Ok(Json(r)),
-        Err(InstallError::Conflicts(ids)) => Err(AppError(
+        Err(InstallError::Conflicts { ids, removes }) => Err(AppError(
             StatusCode::CONFLICT,
             ApiError {
                 error: format!("already installed: {}", ids.join(", ")),
                 conflicts: ids,
+                removes,
             },
         )),
         Err(InstallError::Invalid(e)) => Err(bad(format!("{e:#}"))),
@@ -839,6 +841,7 @@ async fn install_dll(
                     state.eml_pin.version
                 ),
                 conflicts: vec![eml::DBGHELP.to_owned()],
+                removes: Vec::new(),
             },
         )),
         Err(eml::InstallError::Dinput8) => Err(AppError::new(

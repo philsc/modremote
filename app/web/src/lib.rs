@@ -794,6 +794,7 @@ mod tests {
             status,
             message: message.into(),
             conflicts: Vec::new(),
+            removes: Vec::new(),
         };
         assert_eq!(
             stale_reason(failure(0, "The server didn't answer in time.")),

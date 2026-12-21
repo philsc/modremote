@@ -21,7 +21,12 @@ const MAX_ENTRIES: usize = 20_000;
 pub enum InstallError {
     /// Mods with these ids are already installed, and replacing them wasn't
     /// asked for.
-    Conflicts(Vec<String>),
+    Conflicts {
+        ids: Vec<String>,
+        /// The `.asi` files that replacing them would remove, see
+        /// [`InstallResult::removed_plugins`].
+        removes: Vec<String>,
+    },
     /// The zip isn't a mod that can be installed.
     Invalid(anyhow::Error),
     /// The PC couldn't do its part, e.g. write to the game's folder.
@@ -138,7 +143,10 @@ fn install_from(
         existing.push((id.clone(), copies, all_disabled));
     }
     if !conflicts.is_empty() && !replace {
-        return Err(InstallError::Conflicts(conflicts));
+        return Err(InstallError::Conflicts {
+            ids: conflicts,
+            removes: Vec::new(),
+        });
     }
 
     let mut result = InstallResult {
@@ -147,6 +155,7 @@ fn install_from(
         left_out,
         kept_settings: Vec::new(),
         replaced_files: Vec::new(),
+        removed_plugins: Vec::new(),
     };
     for (id, dir) in mods {
         let (old, all_disabled) = existing
@@ -525,7 +534,7 @@ mod tests {
 
         let v2 = || zip_of(&[("mod.json", &manifest("bags", "2.0.0"))]);
         match install_zip(&game, v2(), false) {
-            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["bags"]),
+            Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["bags"]),
             r => panic!("{r:?}"),
         }
         assert_eq!(game.list().unwrap()[0].version.as_deref(), Some("1.0.0"));
@@ -557,7 +566,7 @@ mod tests {
 
         let zip = || zip_of(&[("mod.json", &manifest("bags", "2.0.0"))]);
         match install_zip(&game, zip(), false) {
-            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["bags"]),
+            Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["bags"]),
             r => panic!("{r:?}"),
         }
         let r = install_zip(&game, zip(), true).unwrap();
@@ -574,7 +583,7 @@ mod tests {
 
         let v2 = || zip_of(&[("mod.json", &manifest("better_bags", "2.0.0"))]);
         match install_zip(&game, v2(), false) {
-            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["better_bags"]),
+            Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["better_bags"]),
             r => panic!("{r:?}"),
         }
         let r = install_zip(&game, v2(), true).unwrap();
@@ -603,7 +612,7 @@ mod tests {
                 ])
             };
             match install_zip(&game, zip(), false) {
-                Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["aaa", "zzz"]),
+                Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["aaa", "zzz"]),
                 r => panic!("{r:?}"),
             }
             let r = install_zip(&game, zip(), true).unwrap();

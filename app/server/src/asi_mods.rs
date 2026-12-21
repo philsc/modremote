@@ -844,7 +844,9 @@ fn is_in_own_folder(rel: &str, stems: &HashSet<String>, files: &[&str], others: 
 /// it. So does one the zip has in a subfolder that only this mod uses, see
 /// [`is_in_own_folder`]. Any other is refused. If the old copy was installed by hand, it
 /// isn't known which files are its, so any where the new one's go are taken
-/// to be, unless they're named after another mod's `.asi` file.
+/// to be, unless they're named after another mod's `.asi` file. The old
+/// mod's `.asi` files that the zip has none of the same name for are named
+/// in the refusal and in the result.
 pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResult, InstallError> {
     let layout = layout(game, staging)?;
     let plugins: Vec<&str> = layout
@@ -887,10 +889,21 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         .expect("the layout has an .asi file");
     let id = stem(primary).to_lowercase();
     let name = stem(primary).to_owned();
+    // An update may drop an .asi file, but it may also be another mod's main
+    // one: a mod that came with a helper that was there first is listed
+    // under the helper's name, so any zip with the helper replaces it.
+    let removed_plugins: Vec<String> = old
+        .iter()
+        .flat_map(|m| &m.plugins)
+        .map(|(p, _)| p)
+        .filter(|p| !stems.contains(&stem(p).to_lowercase()))
+        .cloned()
+        .collect();
     if !old.is_empty() && !replace {
-        return Err(InstallError::Conflicts(
-            old.iter().map(|m| m.name.clone()).collect(),
-        ));
+        return Err(InstallError::Conflicts {
+            ids: old.iter().map(|m| m.name.clone()).collect(),
+            removes: removed_plugins,
+        });
     }
 
     // Whose each file is, by its path in lower case, and whether that mod
@@ -1149,6 +1162,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         left_out: layout.left_out,
         kept_settings: kept,
         replaced_files: taken_over,
+        removed_plugins,
     })
 }
 
@@ -1620,6 +1634,39 @@ mod tests {
     }
 
     #[test]
+    fn names_the_asi_files_that_replacing_removes() {
+        let removes = |r: Result<InstallResult, InstallError>| match r {
+            Err(InstallError::Conflicts { ids, removes }) => (ids, removes),
+            r => panic!("expected a conflict, got {r:?}"),
+        };
+        let (common, b) = (("Scripts/Common.asi", "MZ"), ("Scripts/B.asi", "MZ b"));
+        for next in [&[("Scripts/A.asi", "MZ a"), common][..], &[common]] {
+            // The helper was there first, so B is listed under its name.
+            let (_tmp, game) = game();
+            upload(&game, &[common], false).unwrap();
+            let (ids, removed) = removes(upload(&game, &[b, common], false));
+            assert_eq!(ids, ["Common"]);
+            assert!(removed.is_empty(), "{removed:?}");
+            let r = upload(&game, &[b, common], true).unwrap();
+            assert!(r.removed_plugins.is_empty(), "{r:?}");
+
+            let (ids, removed) = removes(upload(&game, next, false));
+            assert_eq!(ids, ["Common"]);
+            assert_eq!(removed, ["Scripts/B.asi"]);
+            assert!(exists(&game, "Scripts/B.asi"));
+            let r = upload(&game, next, true).unwrap();
+            assert_eq!(r.removed_plugins, ["Scripts/B.asi"]);
+            assert!(!exists(&game, "Scripts/B.asi"));
+        }
+
+        // One that only goes into another folder isn't removed.
+        let (_tmp, game) = game();
+        upload(&game, &[common], false).unwrap();
+        let moved = &[("plugins/Common.asi", "MZ")];
+        assert!(removes(upload(&game, moved, false)).1.is_empty());
+    }
+
+    #[test]
     fn a_missing_file_is_still_its_mods() {
         let (_tmp, game) = game();
         let files = &[
@@ -1712,7 +1759,7 @@ mod tests {
             ("Scripts/ExampleMod/more.bin", "more"),
         ];
         match upload(&game, v2, false) {
-            Err(InstallError::Conflicts(names)) => assert_eq!(names, ["ExampleMod"]),
+            Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["ExampleMod"]),
             r => panic!("{r:?}"),
         }
         assert_eq!(read(&game, "Scripts/ExampleMod.asi.disabled"), "MZ v1");
@@ -1771,7 +1818,7 @@ mod tests {
         ];
         assert!(matches!(
             upload(&game, v2, false),
-            Err(InstallError::Conflicts(_))
+            Err(InstallError::Conflicts { .. })
         ));
         let r = upload(&game, v2, true).unwrap();
         assert_eq!(r.kept_settings, ["Scripts/ExampleMod.ini"]);

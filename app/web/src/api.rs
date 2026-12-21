@@ -34,6 +34,7 @@ pub struct Failure {
     pub status: u16,
     pub message: String,
     pub conflicts: Vec<String>,
+    pub removes: Vec<String>,
 }
 
 impl Failure {
@@ -42,6 +43,7 @@ impl Failure {
             status: 0,
             message: format!("Couldn't reach the server: {e}"),
             conflicts: Vec::new(),
+            removes: Vec::new(),
         }
     }
 
@@ -51,6 +53,7 @@ impl Failure {
             status: 0,
             message: "The server didn't answer in time.".into(),
             conflicts: Vec::new(),
+            removes: Vec::new(),
         }
     }
 
@@ -71,6 +74,7 @@ impl Failure {
                 "The server's answer couldn't be read ({e}). Reload the page in case the server was updated."
             ),
             conflicts: Vec::new(),
+            removes: Vec::new(),
         }
     }
 }
@@ -87,12 +91,14 @@ async fn check(resp: Result<Response, gloo_net::Error>) -> Result<Response, Fail
             status,
             message: capitalize(&e.error),
             conflicts: e.conflicts,
+            removes: e.removes,
         },
         Err(_) if status == 413 => too_big(),
         Err(_) => Failure {
             status,
             message: format!("The server answered {status} {}", resp.status_text()),
             conflicts: Vec::new(),
+            removes: Vec::new(),
         },
     })
 }
@@ -105,6 +111,7 @@ fn too_big() -> Failure {
             MAX_UPLOAD_BYTES >> 20
         ),
         conflicts: Vec::new(),
+        removes: Vec::new(),
     }
 }
 
@@ -257,11 +264,7 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
     let result = match attempt(false).await {
         Ok(r) => r,
         Err(f) if f.status == 409 && !f.conflicts.is_empty() => {
-            let question = format!(
-                "Already installed: {}. Replace with the uploaded version? The old copy is kept in mods-backup.",
-                f.conflicts.join(", ")
-            );
-            if !confirm(&question) {
+            if !confirm(&replace_question(&f.conflicts, &f.removes)) {
                 return Ok(Some("Nothing was installed.".into()));
             }
             attempt(true).await?
@@ -271,11 +274,34 @@ pub async fn upload(file: web_sys::File) -> Result<Option<String>, Failure> {
     Ok(Some(upload_note(&result)))
 }
 
+/// What the page asks before an upload replaces `mods`, which removes the
+/// `.asi` files `removes`.
+fn replace_question(mods: &[String], removes: &[String]) -> String {
+    let mut question = format!(
+        "Already installed: {}. Replace with the uploaded version?",
+        mods.join(", ")
+    );
+    if !removes.is_empty() {
+        question.push_str(&format!(
+            " This removes {}, which the upload doesn't have.",
+            removes.join(", ")
+        ));
+    }
+    question.push_str(" The old copy is kept in mods-backup.");
+    question
+}
+
 /// What the page says about an upload that installed `r`.
 fn upload_note(r: &InstallResult) -> String {
     let mut note = format!("Installed {}.", r.installed.join(", "));
     if !r.replaced.is_empty() {
         note.push_str(&format!(" Replaced {}.", r.replaced.join(", ")));
+    }
+    if !r.removed_plugins.is_empty() {
+        note.push_str(&format!(
+            " Removed {}, which the upload doesn't have; the old files are in mods-backup.",
+            r.removed_plugins.join(", ")
+        ));
     }
     if !r.replaced_files.is_empty() {
         note.push_str(&format!(
@@ -401,6 +427,7 @@ fn js_failure(e: wasm_bindgen::JsValue) -> Failure {
         status: 0,
         message: format!("The browser refused: {e:?}"),
         conflicts: Vec::new(),
+        removes: Vec::new(),
     }
 }
 
@@ -472,6 +499,7 @@ mod tests {
             left_out: (1..=7).map(|n| format!("f{n}")).collect(),
             kept_settings: vec!["Scripts/Example.ini".into()],
             replaced_files: Vec::new(),
+            removed_plugins: Vec::new(),
         };
         assert_eq!(
             upload_note(&r),
@@ -495,6 +523,28 @@ mod tests {
         assert_eq!(
             upload_note(&r),
             "Installed Example. Replaced Example. Also replaced Scripts/shared.dll, which may have been another mod's; the old files are in mods-backup."
+        );
+        let r = InstallResult {
+            replaced_files: Vec::new(),
+            removed_plugins: vec!["Scripts/Other.asi".into()],
+            ..r
+        };
+        assert_eq!(
+            upload_note(&r),
+            "Installed Example. Replaced Example. Removed Scripts/Other.asi, which the upload doesn't have; the old files are in mods-backup."
+        );
+    }
+
+    #[test]
+    fn asks_before_replacing() {
+        let mods = ["Example".to_owned()];
+        assert_eq!(
+            replace_question(&mods, &[]),
+            "Already installed: Example. Replace with the uploaded version? The old copy is kept in mods-backup."
+        );
+        assert_eq!(
+            replace_question(&mods, &["Scripts/Other.asi".to_owned()]),
+            "Already installed: Example. Replace with the uploaded version? This removes Scripts/Other.asi, which the upload doesn't have. The old copy is kept in mods-backup."
         );
     }
 

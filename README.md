@@ -122,6 +122,11 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   move there too. A zip that shares an `.asi` file with a mod, e.g. a
   helper, but lacks the one that mod is named after isn't a version of it:
   the upload is refused, and you'd have to delete that mod first.
+  If replacing removes an `.asi` file that the zip has none of the same name
+  for, the page names it when it asks. It may be another mod's: if you
+  install a helper by itself first, a mod that comes with it is listed under
+  the helper's name, and so another mod with the same helper would replace
+  it.
 
 ### Installing the Ultimate ASI Loader
 
