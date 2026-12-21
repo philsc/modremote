@@ -58,21 +58,30 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
 An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
 
 - **Where its files go:** the zip's `Scripts` or `plugins` folders keep
-  their layout, also inside a folder named after the mod. READMEs and other
-  documents directly in them are left out. A zip with just
-  an `.asi` file goes into `<game>/Scripts/`, with the files and folders next
-  to it. DLLs, programs and READMEs next to it, e.g. a copy of the ASI
-  loader, the loader's own `global.ini`, and `.asi` files in the folders
-  next to it, which may be other variants of the mod, are left out, and so
-  are `.asi.disabled` files anywhere in the zip. The page names what was
-  left out, except for the metadata that macOS adds to zips. A zip with an
-  `.asi` file next to a `Scripts` or `plugins` folder, made to be extracted
-  into the game's folder, is refused.
+  their layout, also inside a folder named after the mod. A zip with just an
+  `.asi` file goes into `<game>/Scripts/`, with the files and folders next
+  to it. These are left out:
+  - directly in the `Scripts` or `plugins` folder, or next to a lone `.asi`
+    file: READMEs and other documents, `.txt` files not named after an
+    `.asi` file in the zip, and a `fomod` folder, which is for mod managers.
+    Many zips have these under the same names, and two mods can't share a
+    file.
+  - next to a lone `.asi` file: DLLs and programs, e.g. a copy of the ASI
+    loader, and `.asi` files in the folders next to it, which may be other
+    variants of the mod.
+  - anywhere in the zip: the loader's own `global.ini`, and `.asi.disabled`
+    files.
+
+  The page names what was left out, except for the metadata that macOS adds
+  to zips. A zip with an `.asi` file next to a `Scripts` or `plugins` folder,
+  made to be extracted into the game's folder, is refused.
+
 - **Never overwrites** a file that isn't the mod's own: the upload is
   refused instead, also if the file is another mod's and is missing. A
   settings file named after the mod's `.asi` file, e.g. one the mod wrote
   when it ran, doesn't stop the upload: it's kept, and is part of the mod
-  from then on, so deleting the mod deletes it.
+  from then on, also if the zip has no such file, so deleting the mod
+  deletes it.
 - **What was installed** is recorded in `<game>/.modremote-asi/`, so that
   deleting the mod deletes its files. An ASI mod you put there by hand
   is listed too, by its `.asi` file; deleting it deletes just that file.

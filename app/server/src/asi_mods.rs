@@ -39,6 +39,9 @@ const OFF: &str = ".disabled";
 /// The loader's own settings, which a mod's zip may come with. They would
 /// change how the loader loads every mod.
 const LOADER_SETTINGS: [&str; 2] = ["global.ini", "dinput8.ini"];
+/// The folder some zips have with data for mod managers' installers. No mod
+/// reads it.
+const INSTALLER_DATA: &str = "fomod";
 /// The extensions of settings files, whose changes an update keeps.
 const SETTINGS: [&str; 8] = ["ini", "cfg", "conf", "json", "toml", "yaml", "yml", "xml"];
 
@@ -165,6 +168,10 @@ fn is_plugin(rel: &str) -> bool {
 fn stem(rel: &str) -> &str {
     let name = file_name(rel);
     &name[..name.len() - ASI.len()]
+}
+
+fn is_loader_settings(rel: &str) -> bool {
+    LOADER_SETTINGS.contains(&file_name(rel).to_ascii_lowercase().as_str())
 }
 
 fn is_settings(rel: &str) -> bool {
@@ -485,11 +492,18 @@ struct Layout {
 
 /// Whether a file is a document, e.g. a README, going by its name. An
 /// `.asi` or settings file isn't: a mod's name can start with "License".
-fn is_document(name: &str) -> bool {
+/// Nor is a `.txt` file named after one of the zip's `.asi` files, whose
+/// names without the extension, in lower case, are `stems`: the mod may
+/// read it.
+fn is_document(name: &str, stems: &HashSet<String>) -> bool {
     if is_plugin(name) || is_settings(name) {
         return false;
     }
-    let name = name.to_ascii_lowercase();
+    let lower = name.to_lowercase();
+    if let Some(base) = lower.strip_suffix(".txt") {
+        return !stems.contains(base);
+    }
+    let name = lower;
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     ["md", "pdf", "url", "html", "htm"].contains(&ext)
         || ["readme", "license", "licence", "changelog"]
@@ -497,19 +511,31 @@ fn is_document(name: &str) -> bool {
             .any(|p| name.starts_with(p))
 }
 
-/// Whether a file next to a bare `.asi` file in a zip goes with it:
-/// not a DLL or program, which may be the loader, nor a document.
-fn goes_with_plugin(name: &str) -> bool {
+/// Whether a file, by its path in the folder the `.asi` files are laid out
+/// from, isn't the mod's own but one that many zips have: a document
+/// directly in the folder, or data for mod managers' installers. Two mods'
+/// would go to the same place, and the second mod would be refused.
+fn is_generic(rest: &[String], stems: &HashSet<String>) -> bool {
+    match rest {
+        [name] => is_document(name, stems),
+        [top, .., name] => top.eq_ignore_ascii_case(INSTALLER_DATA) && !is_plugin(name),
+        [] => false,
+    }
+}
+
+/// Whether a file next to a bare `.asi` file in a zip may be the loader.
+fn is_dll_or_program(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    !(lower.ends_with(".dll") || lower.ends_with(".exe") || is_document(name))
+    lower.ends_with(".dll") || lower.ends_with(".exe")
 }
 
 /// Where the files of the zip extracted into `staging` go. The `scripts`
 /// and `plugins` folders in it keep their layout, at any depth, e.g. in a
-/// folder named after the mod, except that documents directly in them are
-/// left out: every mod's README would go to the same place. Without them,
+/// folder named after the mod, except for files that many zips have, see
+/// [`is_generic`], which are left out here and below. Without them,
 /// the `.asi` file nearest the top goes into `Scripts`, with the files and
-/// folders next to it, but not `.asi` files in those folders: they may be
+/// folders next to it, but not DLLs and programs next to it, which may be
+/// the loader, or `.asi` files in those folders: they may be
 /// alternatives to it, and the loader would load them too. The rest is left
 /// out, and so is every `.asi.disabled` file, which would be listed as a mod
 /// of its own. A zip with an `.asi` file next to such a folder is refused:
@@ -535,8 +561,6 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             folders.iter().position(is_root).map(|i| (parts, i))
         })
         .collect();
-    let is_loader_settings =
-        |rel: &str| LOADER_SETTINGS.contains(&file_name(rel).to_ascii_lowercase().as_str());
     for parts in &all {
         let (name, base) = parts.split_last().expect("a file has a name");
         if !is_plugin(name) || base.iter().any(is_root) {
@@ -552,6 +576,12 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             )));
         }
     }
+    let stems: HashSet<String> = all
+        .iter()
+        .filter_map(|parts| parts.last())
+        .filter(|name| is_plugin(name))
+        .map(|name| stem(name).to_lowercase())
+        .collect();
     let mut placed: Vec<(&Vec<String>, String)> = Vec::new();
     if in_roots
         .iter()
@@ -559,7 +589,7 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     {
         for (parts, i) in in_roots {
             let rest = &parts[i + 1..];
-            if matches!(rest, [name] if is_document(name)) {
+            if is_generic(rest, &stems) {
                 continue;
             }
             placed.push((parts, join(&target(&parts[i]), &rest.join("/"))));
@@ -579,10 +609,10 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
                 continue;
             };
             let goes = match rest {
-                [name] => goes_with_plugin(name),
+                [name] => !is_dll_or_program(name),
                 _ => !is_plugin(&rest.join("/")),
             };
-            if !goes {
+            if !goes || is_generic(rest, &stems) {
                 continue;
             }
             placed.push((parts, join(&folder, &rest.join("/"))));
@@ -691,7 +721,8 @@ fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Car
 /// file they're named after is in another folder now, and the new one is
 /// disabled if the old one was. A file that's already there and isn't the
 /// old mod's is never overwritten: a settings file named after one of the
-/// `.asi` files stays and becomes the mod's, and any other is refused.
+/// `.asi` files stays and becomes the mod's, also if the zip doesn't have
+/// it, and any other is refused.
 pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResult, InstallError> {
     let layout = layout(game, staging)?;
     let plugins: Vec<&str> = layout
@@ -833,6 +864,40 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         {
             kept.push(f.path.clone());
             record.files.push(f.clone());
+        }
+    }
+    // So do settings next to a new .asi file and named after it that neither
+    // the zip nor a record has, e.g. ones the mod wrote when it ran. They're
+    // the mod's from now on.
+    for plugin in &plugins {
+        let folder = folder_of(plugin);
+        let dir = path_in(&game.root, folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        let stems = HashSet::from([stem(plugin).to_lowercase()]);
+        for name in files_in(&dir)? {
+            let rel = join(folder, &name);
+            if !is_settings_of(&name, &stems)
+                || is_loader_settings(&name)
+                || is_carried_to(&rel)
+                || owners.contains_key(&rel.to_ascii_lowercase())
+                || record
+                    .files
+                    .iter()
+                    .any(|f| f.path.eq_ignore_ascii_case(&rel))
+            {
+                continue;
+            }
+            if !old.is_empty() {
+                old_files.push(rel.clone());
+            }
+            kept.push(rel.clone());
+            // No file's hash equals this, so updates see it as changed.
+            record.files.push(RecordedFile {
+                path: rel,
+                sha256: String::new(),
+            });
         }
     }
     for c in &carried {
@@ -1118,6 +1183,56 @@ mod tests {
         assert!(exists(&game, "Scripts/LicenseFix.asi"));
         assert!(exists(&game, "Scripts/LicenseFix.ini"));
         assert!(exists(&game, "Scripts/helper.dll"));
+    }
+
+    #[test]
+    fn leaves_out_generic_files_two_mods_would_share() {
+        let (_tmp, game) = game();
+        for (a, b, shared) in [
+            ("A.asi", "B.asi", "Instructions.txt"),
+            ("Scripts/C.asi", "Scripts/D.asi", "Scripts/Install.txt"),
+            ("E.asi", "F.asi", "fomod/info.xml"),
+            ("Scripts/G.asi", "Scripts/H.asi", "Scripts/FOMod/info.xml"),
+        ] {
+            for asi in [a, b] {
+                let r = upload(&game, &[(asi, "MZ"), (shared, "x")], false).unwrap();
+                assert_eq!(r.left_out, [shared], "{asi}");
+            }
+        }
+        assert_eq!(summary(&game).len(), 8);
+        assert_eq!(
+            files_in(&game.root.join("Scripts")).unwrap(),
+            [
+                "A.asi", "B.asi", "C.asi", "D.asi", "E.asi", "F.asi", "G.asi", "H.asi"
+            ]
+        );
+        assert!(!exists(&game, "Scripts/fomod"));
+        assert!(!exists(&game, "Scripts/FOMod"));
+    }
+
+    #[test]
+    fn keeps_text_files_that_may_be_the_mods() {
+        let (_tmp, game) = game();
+        // Named after the .asi file, or in a folder of the mod's.
+        for files in [
+            &[
+                ("Bare.asi", "MZ"),
+                ("bare.txt", "x"),
+                ("Bare/list.txt", "x"),
+            ][..],
+            &[
+                ("Scripts/LicenseFix.asi", "MZ"),
+                ("Scripts/LicenseFix.txt", "x"),
+                ("Scripts/LicenseFix/list.txt", "x"),
+            ],
+        ] {
+            let r = upload(&game, files, false).unwrap();
+            assert!(r.left_out.is_empty(), "{:?}", r.left_out);
+        }
+        assert!(exists(&game, "Scripts/bare.txt"));
+        assert!(exists(&game, "Scripts/Bare/list.txt"));
+        assert!(exists(&game, "Scripts/LicenseFix.txt"));
+        assert!(exists(&game, "Scripts/LicenseFix/list.txt"));
     }
 
     #[test]
@@ -1598,6 +1713,57 @@ mod tests {
     }
 
     #[test]
+    fn settings_the_mod_wrote_are_its_even_if_the_zip_lacks_them() {
+        let (_tmp, game) = game();
+        let files = &[("M.asi", "MZ")];
+        upload(&game, files, false).unwrap();
+        fs::write(game.root.join("Scripts/M.ini"), "speed=9").unwrap();
+        // Not named after the mod, so it isn't known whose it is.
+        fs::write(game.root.join("Scripts/shared.ini"), "mine").unwrap();
+        // Also on the update after that.
+        for _ in 0..2 {
+            let r = upload(&game, files, true).unwrap();
+            assert_eq!(r.kept_settings, ["Scripts/M.ini"]);
+            assert_eq!(read(&game, "Scripts/M.ini"), "speed=9");
+        }
+        // The old copy in the backup has them too.
+        let backups = mods::subdirs(&game.backup_dir()).unwrap();
+        assert_eq!(backups.len(), 2);
+        for b in backups {
+            let ini = game.backup_dir().join(b).join("Scripts/M.ini");
+            assert_eq!(fs::read_to_string(ini).unwrap(), "speed=9");
+        }
+        delete(&game, "m").unwrap();
+        assert!(!exists(&game, "Scripts/M.ini"));
+        assert_eq!(read(&game, "Scripts/shared.ini"), "mine");
+    }
+
+    #[test]
+    fn settings_left_there_are_a_new_mods_even_if_the_zip_lacks_them() {
+        let (_tmp, game) = game();
+        fs::create_dir_all(game.root.join("Scripts")).unwrap();
+        fs::write(game.root.join("Scripts/M.ini"), "speed=9").unwrap();
+        let r = upload(&game, &[("M.asi", "MZ")], false).unwrap();
+        assert_eq!(r.kept_settings, ["Scripts/M.ini"]);
+        assert!(!game.backup_dir().exists());
+        delete(&game, "m").unwrap();
+        assert!(!exists(&game, "Scripts/M.ini"));
+    }
+
+    #[test]
+    fn another_mods_settings_stay_its_own() {
+        let (_tmp, game) = game();
+        let other = &[("Scripts/Other.asi", "MZ"), ("Scripts/M.ini", "theirs")];
+        upload(&game, other, false).unwrap();
+        for replace in [false, true] {
+            let r = upload(&game, &[("M.asi", "MZ")], replace).unwrap();
+            assert!(r.kept_settings.is_empty());
+        }
+        delete(&game, "m").unwrap();
+        assert_eq!(read(&game, "Scripts/M.ini"), "theirs");
+    }
+
+    #[test]
     fn keeps_settings_left_from_a_mod_installed_by_hand() {
         let (_tmp, game) = game();
         fs::create_dir_all(game.root.join("Scripts")).unwrap();
@@ -1732,8 +1898,12 @@ mod tests {
         assert_eq!(plugin_file("A.ini"), None);
         assert!(is_settings("Scripts/A.INI"));
         assert!(!is_settings("Scripts/A.dat"));
-        assert!(!goes_with_plugin("README.md"));
-        assert!(!goes_with_plugin("version.dll"));
-        assert!(goes_with_plugin("A.ini"));
+        let stems = HashSet::from(["a".to_owned()]);
+        assert!(is_document("README.md", &stems));
+        assert!(is_document("notes.txt", &stems));
+        assert!(!is_document("A.txt", &stems));
+        assert!(is_dll_or_program("version.dll"));
+        assert!(!is_document("A.ini", &stems));
+        assert!(!is_dll_or_program("A.ini"));
     }
 }
