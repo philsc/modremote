@@ -72,8 +72,11 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   - `Scripts` or `plugins` folders without an `.asi` file that aren't next
     to the one with the mod's, e.g. `Optional/Scripts`, which may be a
     preset.
-  - anywhere in the zip: the loader's own `global.ini`, and `.asi.disabled`
-    files.
+  - the loader's own `global.ini`, which it reads directly in `Scripts` or
+    `plugins`. A mod's file of that name further down is installed.
+  - anywhere in the zip: `.asi.disabled` files, and `.cxx` files, which
+    aren't supported: the ASI loader would compile and run them, also with
+    the mod turned off.
 
   The page names what was left out, except for the metadata that macOS adds
   to zips. A zip with an `.asi` file next to a `Scripts` or `plugins` folder,

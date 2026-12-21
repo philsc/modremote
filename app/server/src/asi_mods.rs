@@ -6,6 +6,9 @@
 //! renaming its `.asi` files to `.asi.disabled`, which the loader skips, so
 //! that its other files, e.g. its settings, stay where it expects them.
 //!
+//! The loader also compiles and runs every `*.cxx` in those folders. Uploads
+//! leave these out, since they would still run with the mod turned off.
+//!
 //! An ASI mod has no manifest. It is known by its `.asi` file's name: two
 //! `.asi` files of the same name are the same mod. What an upload installed
 //! is recorded in `<game>/.modremote-asi/<id>.json`, with each file's
@@ -36,8 +39,10 @@ const PLUGIN_FOLDERS: [&str; 2] = ["scripts", "plugins"];
 const DEFAULT_FOLDER: &str = "Scripts";
 const ASI: &str = ".asi";
 const OFF: &str = ".disabled";
+/// The extension of C++ source files that the loader compiles and runs.
+const SNIPPET: &str = ".cxx";
 /// The loader's own settings, which a mod's zip may come with. They would
-/// change how the loader loads every mod.
+/// change how the loader loads every mod. See [`is_loader_settings`].
 const LOADER_SETTINGS: [&str; 2] = ["global.ini", "dinput8.ini"];
 /// The folder some zips have with data for mod managers' installers. No mod
 /// reads it.
@@ -187,8 +192,17 @@ fn stem(rel: &str) -> &str {
     &name[..name.len() - ASI.len()]
 }
 
+/// Whether `rel`, a path in the game's folder, is the loader's own settings
+/// file. The loader reads them only from the game's folder and directly in
+/// `scripts` and `plugins`: further down, a file of that name is a mod's.
 fn is_loader_settings(rel: &str) -> bool {
-    LOADER_SETTINGS.contains(&file_name(rel).to_ascii_lowercase().as_str())
+    !folder_of(rel).contains('/')
+        && LOADER_SETTINGS.contains(&file_name(rel).to_ascii_lowercase().as_str())
+}
+
+/// Whether the loader would compile and run `rel` in a plugin folder.
+fn is_snippet(rel: &str) -> bool {
+    rel.to_ascii_lowercase().ends_with(SNIPPET)
 }
 
 fn is_settings(rel: &str) -> bool {
@@ -589,8 +603,9 @@ fn variants(a: &[String], b: &[String]) -> InstallError {
 /// folders next to it, but not DLLs and programs next to it, which may be
 /// the loader, or `.asi` files in those folders: they may be alternatives to
 /// it, and the loader would load them too. The rest is left out, and so is
-/// every `.asi.disabled` file, which would be listed as a mod of its own. A
-/// zip with an `.asi` file next to such a folder is refused: it's made for
+/// every `.asi.disabled` file, which would be listed as a mod of its own, and
+/// every `.cxx` file, which the loader would run even with the mod turned
+/// off. A zip with an `.asi` file next to such a folder is refused: it's made for
 /// the game's own folder, where uploads don't put files. So is one whose
 /// `scripts` and `plugins` folders with `.asi` files are in different
 /// folders: those may be variants of the mod, and the loader would load all
@@ -619,6 +634,8 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
             folders.iter().position(is_root).map(|i| (parts, i))
         })
         .collect();
+    // Never installed, wherever the zip has them.
+    let is_barred = |rel: &str| is_loader_settings(rel) || is_snippet(rel);
     for parts in &all {
         let (name, base) = parts.split_last().expect("a file has a name");
         if !is_plugin(name) || base.iter().any(is_root) {
@@ -626,7 +643,7 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
         }
         if let Some((beside, i)) = in_roots
             .iter()
-            .find(|(p, i)| p[..*i] == *base && !is_loader_settings(&p.join("/")))
+            .find(|(p, i)| p[..*i] == *base && !is_barred(&p[*i..].join("/")))
         {
             return Err(InstallError::Invalid(anyhow!(
                 "the zip has {name} next to a {} folder, so it's made to be extracted into the game's folder, which Mod Remote doesn't do; nothing was installed",
@@ -708,7 +725,13 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
         }
     }
     let is_off = |rel: &str| matches!(plugin_file(file_name(rel)), Some((_, false)));
-    placed.retain(|(_, rel)| !is_loader_settings(rel) && !is_off(rel));
+    // With a bare .asi file, a `Scripts` folder's files go further down than
+    // in the zip, but the loader's settings in it still aren't the mod's.
+    let is_barred_in_root = |parts: &[String]| {
+        let root = parts[..parts.len() - 1].iter().position(is_root);
+        root.is_some_and(|i| is_barred(&parts[i..].join("/")))
+    };
+    placed.retain(|(parts, rel)| !is_barred(rel) && !is_barred_in_root(parts) && !is_off(rel));
 
     let mut seen = HashSet::new();
     let mut files = Vec::new();
@@ -785,7 +808,8 @@ fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Car
             for name in files_in(&dir)? {
                 let (from, to) = (join(folder, &name), join(to, &name));
                 if !is_settings_of(&name, &stems)
-                    || is_loader_settings(&name)
+                    || is_loader_settings(&from)
+                    || is_loader_settings(&to)
                     || new.iter().any(|rel| rel.eq_ignore_ascii_case(&from))
                     || carried.iter().any(|c| {
                         c.from.eq_ignore_ascii_case(&from) || c.to.eq_ignore_ascii_case(&to)
@@ -1059,7 +1083,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         for name in files_in(&dir)? {
             let rel = join(folder, &name);
             if !is_settings_of(&name, &stems)
-                || is_loader_settings(&name)
+                || is_loader_settings(&rel)
                 || is_carried_to(&rel)
                 || owners.contains_key(&rel.to_ascii_lowercase())
                 || record
@@ -1330,6 +1354,86 @@ mod tests {
         assert!(!exists(&game, "dinput8.dll"));
         assert!(!exists(&game, "Scripts/dinput8.dll"));
         assert!(!exists(&game, "Scripts/global.ini"));
+    }
+
+    #[test]
+    fn leaves_out_cxx_files_which_the_loader_would_run() {
+        for (files, left_out) in [
+            (
+                [
+                    ("Mod.asi", "MZ"),
+                    ("Mod.cxx", "code"),
+                    ("src/hook.CXX", "code"),
+                ],
+                ["Mod.cxx", "src/hook.CXX"],
+            ),
+            (
+                [
+                    ("Scripts/Mod.asi", "MZ"),
+                    ("Scripts/Mod.cxx", "code"),
+                    ("Scripts/Mod/hook.cxx", "code"),
+                ],
+                ["Scripts/Mod/hook.cxx", "Scripts/Mod.cxx"],
+            ),
+            (
+                [
+                    ("Mod.asi", "MZ"),
+                    ("Scripts/Mod.cxx", "code"),
+                    ("Scripts/global.ini", "x"),
+                ],
+                ["Scripts/Mod.cxx", "Scripts/global.ini"],
+            ),
+        ] {
+            let (_tmp, game) = game();
+            let r = upload(&game, &files, false).unwrap();
+            assert_eq!(r.left_out, left_out);
+            assert_eq!(
+                walk(&game.root.join("Scripts")).unwrap(),
+                [["Mod.asi".to_owned()]]
+            );
+        }
+    }
+
+    #[test]
+    fn a_mods_own_global_ini_in_its_subfolder_is_installed() {
+        for (files, left_out) in [
+            (
+                [
+                    ("Scripts/Mod.asi", "MZ"),
+                    ("Scripts/Mod/global.ini", "a=1"),
+                    ("Scripts/global.ini", "loader"),
+                ],
+                "Scripts/global.ini",
+            ),
+            (
+                [
+                    ("Mod.asi", "MZ"),
+                    ("Mod/global.ini", "a=1"),
+                    ("global.ini", "loader"),
+                ],
+                "global.ini",
+            ),
+        ] {
+            let (_tmp, game) = game();
+            let r = upload(&game, &files, false).unwrap();
+            assert_eq!(r.left_out, [left_out]);
+            assert_eq!(read(&game, "Scripts/Mod/global.ini"), "a=1");
+            assert!(!exists(&game, "Scripts/global.ini"));
+        }
+    }
+
+    #[test]
+    fn a_mods_own_global_ini_doesnt_become_the_loaders() {
+        let (_tmp, game) = game();
+        let v1 = &[
+            ("Scripts/Sub/Global.asi", "MZ v1"),
+            ("Scripts/Sub/global.ini", "a=1"),
+        ];
+        upload(&game, v1, false).unwrap();
+        fs::write(game.root.join("Scripts/Sub/global.ini"), "a=2").unwrap();
+        upload(&game, &[("Scripts/Global.asi", "MZ v2")], true).unwrap();
+        assert!(!exists(&game, "Scripts/global.ini"));
+        assert_eq!(read(&game, "Scripts/Sub/global.ini"), "a=2");
     }
 
     #[test]
