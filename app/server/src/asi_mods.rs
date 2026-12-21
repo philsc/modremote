@@ -261,11 +261,15 @@ fn remove_record(game: &Game, id: &str) -> Result<()> {
 /// where the loader looks, sorted by id.
 pub fn list(game: &Game) -> Result<Vec<AsiMod>> {
     let mut found: BTreeMap<String, AsiMod> = BTreeMap::new();
+    // Which mod recorded each `.asi` file, by its path in lower case. A mod
+    // can have more than the one it's named after.
+    let mut owners: HashMap<String, String> = HashMap::new();
     for (id, record) in records(game)? {
         let mut plugins = Vec::new();
         let mut name = None;
         for f in record.files.iter().filter(|f| is_plugin(&f.path)) {
             name.get_or_insert_with(|| stem(&f.path).to_owned());
+            owners.insert(f.path.to_ascii_lowercase(), id.clone());
             let path = path_in(&game.root, &f.path);
             if path.is_file() {
                 plugins.push((f.path.clone(), true));
@@ -290,7 +294,10 @@ pub fn list(game: &Game) -> Result<Vec<AsiMod>> {
                 continue;
             };
             let rel = join(&folder, on_name);
-            let id = stem(&rel).to_lowercase();
+            let id = owners
+                .get(&rel.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| stem(&rel).to_lowercase());
             let m = found.entry(id.clone()).or_insert_with(|| AsiMod {
                 id,
                 name: stem(&rel).to_owned(),
@@ -879,6 +886,32 @@ mod tests {
         assert!(exists(&game, "Scripts/Unrelated.txt"));
         assert!(list(&game).unwrap().is_empty());
         assert!(!record_path(&game, "examplemod").exists());
+    }
+
+    #[test]
+    fn a_mod_with_two_asi_files_is_one_mod() {
+        let (_tmp, game) = game();
+        let files = &[("Scripts/Alpha.asi", "MZ a"), ("Scripts/Beta.asi", "MZ b")];
+        upload(&game, files, false).unwrap();
+        assert_eq!(summary(&game), [("alpha".to_owned(), true)]);
+
+        set_enabled(&game, "alpha", false).unwrap();
+        assert!(exists(&game, "Scripts/Alpha.asi.disabled"));
+        assert!(exists(&game, "Scripts/Beta.asi.disabled"));
+        assert_eq!(summary(&game), [("alpha".to_owned(), false)]);
+        assert_eq!(find(&game, "alpha").unwrap().info().problem, None);
+
+        // The same name elsewhere isn't the recorded file.
+        fs::create_dir_all(game.root.join("plugins")).unwrap();
+        fs::write(game.root.join("plugins/Beta.asi"), "MZ by hand").unwrap();
+        assert_eq!(
+            summary(&game),
+            [("alpha".to_owned(), false), ("beta".to_owned(), true)]
+        );
+
+        delete(&game, "alpha").unwrap();
+        assert!(!exists(&game, "Scripts/Beta.asi.disabled"));
+        assert_eq!(summary(&game), [("beta".to_owned(), true)]);
     }
 
     #[test]
