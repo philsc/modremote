@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use zip::ZipWriter;
 use zip::write::{SimpleFileOptions, StreamWriter};
 
-use crate::saves::{BACKUP_PREFIX, utc_parts};
+use crate::saves::{BACKUP_PREFIX, GAME_STARTED_FILE, utc_parts};
 
 /// How much of a file is read, and sent, at a time.
 const CHUNK: usize = 64 << 10;
@@ -38,7 +38,13 @@ impl From<anyhow::Error> for OpenError {
 /// first, each by name.
 pub fn list(backups_dir: &Path, path: &str) -> Result<Vec<BackupEntry>, OpenError> {
     if path.is_empty() {
-        let mut entries: Vec<_> = backups(backups_dir)?.iter().map(describe).collect();
+        let mut entries: Vec<_> = backups(backups_dir)?
+            .iter()
+            .map(|e| BackupEntry {
+                game_started: e.path().join(GAME_STARTED_FILE).is_file(),
+                ..describe(e)
+            })
+            .collect();
         // Their names have the time in them, so that they sort by it.
         entries.sort_by(|a, b| b.name.cmp(&a.name));
         return Ok(entries);
@@ -154,6 +160,7 @@ fn describe(entry: &DirEntry) -> BackupEntry {
         } else {
             meta.map(|m| m.len())
         },
+        game_started: false,
     }
 }
 
@@ -354,6 +361,17 @@ mod tests {
         assert_eq!(entries[0].size, Some(40));
         assert!(entries[0].is_dir && entries[0].modified.is_some());
         assert_eq!(entries[1].size, Some(10));
+    }
+
+    #[test]
+    fn tells_which_backups_the_game_started_during() {
+        let tmp = fake_backups();
+        let dir = tmp.path().join("save-backups");
+        fs::write(dir.join(OLD).join(GAME_STARTED_FILE), "").unwrap();
+        let entries = list(&dir, "").unwrap();
+        assert_eq!(names(&entries), [NEW, OLD]);
+        assert!(!entries[0].game_started);
+        assert!(entries[1].game_started);
     }
 
     #[test]

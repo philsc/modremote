@@ -691,7 +691,8 @@ async fn install_eml(
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
             let game = state.game.as_ref().expect("checked by require_stopped");
-            let back_up_saves = || saves::back_up(&state.saves, &state.save_backups_dir);
+            let back_up_saves =
+                || saves::back_up(&state.saves, &state.save_backups_dir, &state.game_running);
             eml::install(
                 game,
                 &state.eml,
@@ -730,9 +731,13 @@ async fn install_eml(
         Err(eml::InstallError::Running { saves_backup }) => Err(AppError::new(
             StatusCode::CONFLICT,
             match saves_backup {
+                Some(b) if b.game_started => format!(
+                    "{MODS_RUNNING} It started while the save games were being backed up to {}, so the backup may hold a half-written save.",
+                    b.dir.display()
+                ),
                 Some(b) => format!(
                     "{MODS_RUNNING} The save games were backed up to {} first.",
-                    b.display()
+                    b.dir.display()
                 ),
                 None => MODS_RUNNING.to_owned(),
             },
@@ -756,20 +761,18 @@ async fn back_up_saves(
     require_login(&state, &headers)?;
     let changes = state.changes.clone().lock_owned().await;
     refuse_while_running(&state, SAVES_RUNNING).await?;
-    let (backup, started) = {
+    let backup = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
-            let backup = saves::back_up(&state.saves, &state.save_backups_dir)?;
-            // The copy can take a while, and a game that started during
-            // it may have been in the middle of writing a save.
-            let started = backup.is_some() && (state.game_running)();
-            anyhow::Ok((backup, started))
+            saves::back_up(&state.saves, &state.save_backups_dir, &state.game_running)
         })
         .await
         .map_err(anyhow::Error::from)??
     };
-    if let (Some(b), true) = (&backup, started) {
+    if let Some(b) = &backup
+        && b.game_started
+    {
         return Err(AppError::new(
             StatusCode::CONFLICT,
             format!(
@@ -1938,6 +1941,13 @@ mod tests {
             e.error.contains(&*dirs[0].path().display().to_string()),
             "{body}"
         );
+
+        // The backup stays marked once the message is gone.
+        let (status, _, body) = h.send(PHONE, with(&c, get("/api/backups"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: Vec<BackupEntry> = serde_json::from_str(&body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].game_started);
     }
 
     fn get(uri: &str) -> Request<Body> {
@@ -1952,7 +1962,7 @@ mod tests {
         let (status, _, body) = h.send(PHONE, with(&cookie, get("/api/backups"))).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
 
-        let dir = saves::back_up(&h.state.saves, &h.state.save_backups_dir)
+        let dir = saves::back_up(&h.state.saves, &h.state.save_backups_dir, &|| false)
             .unwrap()
             .unwrap()
             .dir;
@@ -2004,7 +2014,7 @@ mod tests {
     async fn backups_need_a_login_and_stay_in_their_folder() {
         let h = harness(|| false);
         let cookie = h.log_in().await;
-        saves::back_up(&h.state.saves, &h.state.save_backups_dir).unwrap();
+        saves::back_up(&h.state.saves, &h.state.save_backups_dir, &|| false).unwrap();
         for uri in [
             "/api/backups",
             "/api/backups/file?path=x",

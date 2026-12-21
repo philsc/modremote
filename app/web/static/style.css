@@ -294,6 +294,13 @@ button:disabled,
   font-family: ui-monospace, monospace;
 }
 
+.listing .head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
 .crumbs {
   font-size: 1rem;
   margin: 0.5rem 0;
@@ -340,6 +347,14 @@ button:disabled,
 
 .listing .dir .name {
   font-weight: 600;
+}
+
+.listing .name .warning {
+  display: block;
+  margin-top: 0.35rem;
+  font-family: system-ui, sans-serif;
+  font-size: 0.85rem;
+  font-weight: 400;
 }
 
 .listing .name .zip {

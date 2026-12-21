@@ -199,6 +199,10 @@ pub struct Backup {
     /// The Steam Cloud copies left out of it, by their folder name, e.g.
     /// `steam-userdata-111`. `SKIPPED_FILE` in it says why.
     pub skipped: Vec<String>,
+    /// Whether the game was running once the saves were copied, so that it
+    /// may have been writing one meanwhile. `GAME_STARTED_FILE` in the
+    /// backup says so too.
+    pub game_started: bool,
 }
 
 /// Copies every save folder in `locations` into a new folder in
@@ -211,7 +215,16 @@ pub struct Backup {
 /// account's or a file Steam holds open while it syncs, is left out,
 /// logged and listed in `SKIPPED_FILE` in the backup, rather than failing
 /// the backup and with it an EML install.
-pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<Backup>> {
+///
+/// The caller checks that the game isn't running before this. The copy can
+/// take a while, so `running` is asked again after it. If the game started,
+/// the backup is kept, but marked with `GAME_STARTED_FILE` before it gets
+/// its name, so that it's never taken for a good one.
+pub fn back_up(
+    locations: &Locations,
+    backups_dir: &Path,
+    running: &dyn Fn() -> bool,
+) -> Result<Option<Backup>> {
     let sources = locations.sources();
     if sources.is_empty() {
         return Ok(None);
@@ -243,12 +256,22 @@ pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<Backu
         n += 1;
     };
     let result = copy_sources(&sources, &partial).and_then(|skipped| {
+        let game_started = running();
+        if game_started {
+            let file = partial.join(GAME_STARTED_FILE);
+            fs::write(&file, GAME_STARTED_NOTE)
+                .with_context(|| format!("writing {}", file.display()))?;
+        }
         crate::mods::rename(&partial, &dest)
             .with_context(|| format!("renaming {} to {}", partial.display(), dest.display()))?;
-        Ok(skipped)
+        Ok(Backup {
+            dir: dest,
+            skipped,
+            game_started,
+        })
     });
     match result {
-        Ok(skipped) => Ok(Some(Backup { dir: dest, skipped })),
+        Ok(backup) => Ok(Some(backup)),
         Err(e) => {
             let _ = fs::remove_dir_all(&partial);
             Err(e)
@@ -258,6 +281,10 @@ pub fn back_up(locations: &Locations, backups_dir: &Path) -> Result<Option<Backu
 
 /// The file in a backup that lists the Steam Cloud copies left out of it.
 pub const SKIPPED_FILE: &str = "skipped.txt";
+/// The file that marks a backup during which the game started.
+pub const GAME_STARTED_FILE: &str = "game-started.txt";
+const GAME_STARTED_NOTE: &str =
+    "Enshrouded started while this backup was being made, so it may hold a half-written save.\n";
 
 /// Returns the names of the Steam Cloud copies left out.
 fn copy_sources(sources: &[(String, PathBuf)], dest: &Path) -> Result<Vec<String>> {
@@ -340,7 +367,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let locations = fake_saves(tmp.path());
         let backups = tmp.path().join("save-backups");
-        let backup = back_up(&locations, &backups).unwrap().unwrap();
+        let backup = back_up(&locations, &backups, &|| false).unwrap().unwrap();
         assert!(backup.skipped.is_empty());
         assert!(!backup.dir.join(SKIPPED_FILE).exists());
         let dest = backup.dir;
@@ -357,7 +384,10 @@ pub(crate) mod tests {
         assert!(!dest.join("steam-userdata-222").exists());
 
         // A second backup in the same second gets its own folder.
-        let again = back_up(&locations, &backups).unwrap().unwrap().dir;
+        let again = back_up(&locations, &backups, &|| false)
+            .unwrap()
+            .unwrap()
+            .dir;
         assert_ne!(again, dest);
         assert!(again.join("saved-games/3ad85aea").is_file());
 
@@ -374,6 +404,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn marks_a_backup_during_which_the_game_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let locations = fake_saves(tmp.path());
+        let backups = tmp.path().join("save-backups");
+        let good = back_up(&locations, &backups, &|| false).unwrap().unwrap();
+        assert!(!good.game_started);
+        assert!(!good.dir.join(GAME_STARTED_FILE).exists());
+
+        let running = || {
+            // The saves are copied, but the backup can't be seen yet.
+            let partial = fs::read_dir(&backups)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .find(|e| e.file_name().to_string_lossy().starts_with(PARTIAL_PREFIX))
+                .unwrap();
+            assert!(partial.path().join("saved-games/3ad85aea").is_file());
+            true
+        };
+        let marked = back_up(&locations, &backups, &running).unwrap().unwrap();
+        assert!(marked.game_started);
+        assert!(marked.dir.join("saved-games/3ad85aea").is_file());
+        assert!(marked.dir.join(GAME_STARTED_FILE).is_file());
+    }
+
+    #[test]
     fn nothing_to_back_up_is_no_backup() {
         let tmp = tempfile::tempdir().unwrap();
         let locations = Locations {
@@ -381,7 +436,7 @@ pub(crate) mod tests {
             steam_roots: vec![tmp.path().join("no-steam")],
         };
         let backups = tmp.path().join("save-backups");
-        assert_eq!(back_up(&locations, &backups).unwrap(), None);
+        assert_eq!(back_up(&locations, &backups, &|| false).unwrap(), None);
         assert!(!backups.exists());
     }
 
@@ -422,7 +477,7 @@ pub(crate) mod tests {
             return;
         }
         let backups = tmp.path().join("save-backups");
-        let e = back_up(&locations, &backups).unwrap_err();
+        let e = back_up(&locations, &backups, &|| false).unwrap_err();
         make_readable(&unreadable);
         assert!(format!("{e:#}").contains("backing up"), "{e:#}");
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
@@ -442,7 +497,7 @@ pub(crate) mod tests {
             return;
         }
         let backups = tmp.path().join("save-backups");
-        let dest = back_up(&locations, &backups);
+        let dest = back_up(&locations, &backups, &|| false);
         make_readable(&unreadable);
         let backup = dest.unwrap().unwrap();
         assert_eq!(backup.skipped, ["steam-userdata-111"]);
@@ -470,7 +525,7 @@ pub(crate) mod tests {
             return;
         }
         let backups = tmp.path().join("save-backups");
-        let e = back_up(&locations, &backups);
+        let e = back_up(&locations, &backups, &|| false);
         make_readable(&unreadable);
         assert!(format!("{:#}", e.unwrap_err()).contains("backing up"));
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);

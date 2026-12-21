@@ -53,7 +53,9 @@ Before EML is installed, and whenever you press **Back up save games** on the
 the game, which deletes the game's folder, and uninstalling Mod Remote, and
 a roaming Windows profile doesn't sync it. Nothing deletes old
 backups, so delete them once you don't need them. It's refused while
-Enshrouded runs, since the game could be writing its saves.
+Enshrouded runs, since the game could be writing its saves. If the game
+starts during the copy, the backup is kept, but it may hold a half-written
+save: `game-started.txt` in it says so, and the **Backups** tab marks it.
 
 Every one of these that exists is copied:
 
@@ -77,7 +79,9 @@ the PC losing power, and can be deleted.
 
 The **Backups** tab lists the complete backups, newest first. Folders open,
 files download, and **Download zip** gets a whole backup, without any empty
-folders. That works while the game runs too. The page can't delete or restore a backup.
+folders. That works while the game runs too. **Refresh** loads the listing
+again, e.g. after the PC couldn't be reached. The page can't delete or
+restore a backup.
 
 To restore, quit the game and Steam, and copy a folder's contents back.
 

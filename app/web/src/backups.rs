@@ -89,16 +89,23 @@ pub fn Backups(
     // The number of the latest fetch. An older one that finishes later, or
     // after this is gone, is dropped.
     let latest = StoredValue::new(0u64);
+    let loading = RwSignal::new(false);
+    // Changes when the user asks for the listing again: after it failed to
+    // load, or for a backup that finished after the page gave up on it.
+    let refreshes = RwSignal::new(0u32);
     Effect::new(move |_| {
         changes.track();
+        refreshes.track();
         let path = path.get();
         let n = latest.get_value() + 1;
         latest.set_value(n);
+        loading.set(true);
         spawn_local(async move {
             let result = api::get_json::<Vec<BackupEntry>>(&api_url("", &path)).await;
             if latest.try_get_value() != Some(n) {
                 return;
             }
+            loading.set(false);
             let entries = match result {
                 Err(Failure { status: 401, .. }) => {
                     ctx.logged_out("You were logged out. Log in again.");
@@ -151,7 +158,12 @@ pub fn Backups(
             </Show>
         </section>
         <section class="listing">
-            {move || crumbs(&path.get())}
+            <div class="head">
+                {move || crumbs(&path.get())}
+                <button class="link" on:click=move |_| refreshes.update(|n| *n += 1) prop:disabled=loading>
+                    {move || if loading.get() { "Loading…" } else { "Refresh" }}
+                </button>
+            </div>
             {table}
         </section>
     }
@@ -217,9 +229,16 @@ fn table(path: &[String], entries: Vec<BackupEntry>) -> impl IntoView + use<> {
                     </a>
                 }
             });
+            let doubt = e.game_started.then(|| {
+                view! {
+                    <span class="warning">
+                        "Enshrouded started during this backup, so it may hold a half-written save."
+                    </span>
+                }
+            });
             view! {
                 <tr class:dir=e.is_dir>
-                    <td class="name">{link} {zip}</td>
+                    <td class="name">{link} {doubt} {zip}</td>
                     <td class="mtime">{e.modified.map(when)}</td>
                     <td class="size">{e.size.map_or("?".into(), bytes)}</td>
                 </tr>
