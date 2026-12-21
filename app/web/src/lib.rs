@@ -7,7 +7,7 @@ mod backups;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use modremote_core::{
-    Eml, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin,
+    AsiLoader, Eml, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin,
 };
 use wasm_bindgen::prelude::*;
 
@@ -659,17 +659,59 @@ fn StatusBar(
         }
         .into_any(),
     });
-    // Under Proton, Wine loads its own DLL of that name unless told not to.
+    let loader_version = status.asi_loader_version.clone();
+    let install_loader = move |_| {
+        let question = format!(
+            "Download the Ultimate ASI Loader v{loader_version} from GitHub and install it as dinput8.dll?"
+        );
+        if api::confirm(&question) {
+            change(Box::pin(api::install_asi_loader()));
+        }
+    };
+    let asi_loader = status.game_dir.is_some().then(|| match status.asi_loader {
+        AsiLoader::Installed => view! {
+            <li class="good">"The Ultimate ASI Loader, which loads ASI mods, is installed."</li>
+        }
+        .into_any(),
+        AsiLoader::Missing => view! {
+            <li class="hint eml">
+                "The Ultimate ASI Loader isn't installed. Only ASI mods (.asi files) need it."
+                <button on:click=install_loader prop:disabled=move || locked.get()>
+                    {format!("Install the ASI loader v{}", status.asi_loader_version)}
+                </button>
+            </li>
+        }
+        .into_any(),
+        AsiLoader::Taken => view! {
+            <li class="hint">
+                "The game's dinput8.dll belongs to another tool, such as EML or Kiln, so the Ultimate ASI Loader can't be installed, and ASI mods (.asi files) won't load."
+            </li>
+        }
+        .into_any(),
+        AsiLoader::Unknown => view! {
+            <li class="bad">
+                "Couldn't tell whether the Ultimate ASI Loader is installed: the game's dinput8.dll couldn't be read. The PC's server.log says why."
+            </li>
+        }
+        .into_any(),
+    });
+    // Under Proton, Wine loads its own DLLs of these names unless told not
+    // to.
     let proton = (status.game_dir.is_some() && !status.windows).then(|| {
-        let dll = if status.eml == Eml::Dinput8 {
+        let mut dlls = vec![if status.eml == Eml::Dinput8 {
             "dinput8"
         } else {
             "dbghelp"
-        };
+        }];
+        if status.asi_loader == AsiLoader::Installed {
+            dlls.push("dinput8");
+        }
+        dlls.dedup();
+        let dlls = dlls.join(",");
         view! {
             <li class="hint">
-                "Under Proton, EML also needs this launch option for Enshrouded in Steam:"
-                <code>{format!("WINEDLLOVERRIDES=\"{dll}=native,builtin\" %command%")}</code>
+                "Under Proton, mods also need this launch option for Enshrouded in Steam:"
+                <code>{format!("WINEDLLOVERRIDES=\"{dlls}=native,builtin\" %command%")}</code>
             </li>
         }
     });
@@ -679,6 +721,7 @@ fn StatusBar(
             {stale}
             {game}
             {eml}
+            {asi_loader}
             {proton}
         </ul>
     }

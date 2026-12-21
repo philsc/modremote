@@ -167,6 +167,15 @@ http_file(
     urls = ["https://github.com/Brabb3l/kfc-parser/releases/download/v0.2.0/dbghelp.dll"],
 )
 
+# The Ultimate ASI Loader's zip, the one app/server/src/asi.rs pins, for the
+# same kind of test. Keep both at the same version and hash.
+http_file(
+    name = "asi_loader_zip",
+    downloaded_file_path = "Ultimate-ASI-Loader-NoPDB_x64.zip",
+    sha256 = "d16e0fccf13b92c07baf41ef5b3394a085a03027f07186a1fc44085c574ca461",
+    urls = ["https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.4/Ultimate-ASI-Loader-NoPDB_x64.zip"],
+)
+
 # The npm packages, for now only formatters. After editing package.json, run:
 #   bazel run -- @pnpm//:pnpm --dir $PWD install --lockfile-only
 npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")

@@ -15,20 +15,24 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use modremote_core::{Eml, EmlInstallResult};
+use modremote_core::{AsiLoader, Eml, EmlInstallResult};
 use sha2::{Digest, Sha256};
 
+use crate::asi;
 use crate::mods::{self, Game};
 use crate::saves;
 
 /// The name the game loads EML by, and the one the server installs.
 pub const DBGHELP: &str = "dbghelp.dll";
-/// The other name EML's docs suggest. The server only recognizes it.
+/// The other name EML's docs suggest. The server only recognizes it as
+/// EML; it installs the Ultimate ASI Loader by that name.
 pub const DINPUT8: &str = "dinput8.dll";
 
-/// The EML release the server installs.
+/// A release the server installs: EML, or the Ultimate ASI Loader.
 #[derive(Clone, Debug)]
 pub struct Pin {
+    /// What it is, for messages, e.g. `EML`.
+    pub name: &'static str,
     pub version: &'static str,
     pub url: String,
     pub sha256: [u8; 32],
@@ -57,6 +61,7 @@ pub fn pinned() -> Pin {
 /// The pinned EML, downloaded from `url` unless that's missing or empty.
 fn pinned_from(url: Option<String>) -> Pin {
     Pin {
+        name: "EML",
         version: VERSION,
         url: url
             .filter(|u| !u.is_empty())
@@ -65,53 +70,101 @@ fn pinned_from(url: Option<String>) -> Pin {
     }
 }
 
-/// The most a download may be. EML's DLL is about 20 MB.
+/// The most a download may be. EML's DLL is about 20 MB, the ASI loader's
+/// zip about 1 MB.
 pub const MAX_DOWNLOAD_BYTES: u64 = 128 << 20;
 
 /// Downloads `url` into the file `dest`, of at most `max` bytes.
 pub type Download = fn(url: &str, dest: &Path, max: u64) -> Result<()>;
 
-/// Tells which EML is in a game's folder. Hashing a 20 MB DLL on every
-/// status poll would be wasteful, so the result is kept until the file's
-/// size or modification time changes.
+/// What a file in the game's folder is. Telling may mean reading a 20 MB
+/// DLL, which would be wasteful on every status poll, so the answer is kept
+/// until the file's size or modification time changes.
+#[derive(Debug, Default)]
+pub struct FileCheck {
+    cache: Mutex<Option<(PathBuf, u64, SystemTime, bool)>>,
+}
+
+impl FileCheck {
+    /// `test`'s answer for the file at `path`, or `None` if there's
+    /// nothing there. Something other than a file fails the test.
+    pub fn check(
+        &self,
+        path: &Path,
+        test: impl FnOnce(&Path) -> Result<bool>,
+    ) -> Result<Option<bool>> {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((p, len, time, answer)) = &*cache
+                    && p == path
+                    && *len == meta.len()
+                    && *time == modified
+                {
+                    return Ok(Some(*answer));
+                }
+                let answer = test(path)?;
+                *cache = Some((path.to_path_buf(), meta.len(), modified, answer));
+                Ok(Some(answer))
+            }
+            Ok(_) => Ok(Some(false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
+/// Tells which EML and ASI loader are in a game's folder.
 #[derive(Debug, Default)]
 pub struct Checker {
-    cache: Mutex<Option<(PathBuf, u64, SystemTime, bool)>>,
+    dbghelp: FileCheck,
+    dinput8: FileCheck,
 }
 
 impl Checker {
     /// EML as `dinput8.dll` counts unless `dbghelp.dll` is the pinned EML,
     /// since that name is for when another tool already uses `dbghelp.dll`.
+    /// The Ultimate ASI Loader by that name isn't EML. A `dinput8.dll` that
+    /// can't be read counts as EML, so that a second EML is never installed
+    /// next to it.
     pub fn check(&self, game: &Game, pin: &Pin) -> Result<Eml> {
         let dbghelp = self.check_dbghelp(game, pin);
-        if !matches!(dbghelp, Ok(Eml::Current)) && game.root.join(DINPUT8).is_file() {
-            return Ok(Eml::Dinput8);
+        if matches!(dbghelp, Ok(Eml::Current)) {
+            return dbghelp;
         }
-        dbghelp
+        match self.asi_loader(game) {
+            Ok(AsiLoader::Taken) => Ok(Eml::Dinput8),
+            Err(_) if game.root.join(DINPUT8).is_file() => Ok(Eml::Dinput8),
+            _ => dbghelp,
+        }
     }
 
     /// What `dbghelp.dll` is, leaving `dinput8.dll` out.
     fn check_dbghelp(&self, game: &Game, pin: &Pin) -> Result<Eml> {
-        let path = game.root.join(DBGHELP);
-        match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => {
-                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((p, len, time, current)) = &*cache
-                    && *p == path
-                    && *len == meta.len()
-                    && *time == modified
-                {
-                    return Ok(if *current { Eml::Current } else { Eml::Other });
-                }
-                let current = sha256_of(&path)? == pin.sha256;
-                *cache = Some((path, meta.len(), modified, current));
-                Ok(if current { Eml::Current } else { Eml::Other })
-            }
-            Ok(_) => Ok(Eml::Other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Eml::Missing),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        let current = self.dbghelp.check(&game.root.join(DBGHELP), |path| {
+            Ok(sha256_of(path)? == pin.sha256)
+        })?;
+        Ok(match current {
+            None => Eml::Missing,
+            Some(true) => Eml::Current,
+            Some(false) => Eml::Other,
+        })
+    }
+
+    /// Whether `dinput8.dll` is the Ultimate ASI Loader. Never
+    /// [`AsiLoader::Unknown`]: what can't be told is an error.
+    pub fn asi_loader(&self, game: &Game) -> Result<AsiLoader> {
+        Ok(
+            match self
+                .dinput8
+                .check(&game.root.join(DINPUT8), asi::is_loader)?
+            {
+                None => AsiLoader::Missing,
+                Some(true) => AsiLoader::Installed,
+                Some(false) => AsiLoader::Taken,
+            },
+        )
     }
 }
 
@@ -121,6 +174,9 @@ pub enum InstallError {
     Conflict,
     /// EML is there as `dinput8.dll`, which is left alone.
     Dinput8,
+    /// Another tool's `dinput8.dll` is where the ASI loader would go, and
+    /// it's left alone.
+    Taken,
     /// The game was started while the download ran, so nothing was
     /// installed. Holds where the saves were backed up, if that happened
     /// before the game was noticed.
@@ -142,15 +198,7 @@ pub type BackUpSaves<'a> = &'a dyn Fn() -> Result<Option<saves::Backup>>;
 
 /// Installs the pinned EML as `dbghelp.dll`. Another `dbghelp.dll` is
 /// refused unless `replace`, in which case it's moved to `mods-backup/`.
-/// The caller checks that the game isn't running before this; since the
-/// download can take minutes, `running` is asked again once it has been
-/// checked. Then, before anything in the game's folder changes, the save
-/// games are backed up with `back_up_saves`; if that fails, nothing is
-/// installed. Since the copy can take a while too, a game that started
-/// during it, or that `running` finds after it, installs nothing but keeps
-/// the saves backup. Any failure after the saves were backed up says where
-/// they went. Like an upload, this uses
-/// [`Game::staging_dir`], so it must not run at the same time as one.
+/// See [`install_file`] for the rest.
 pub fn install(
     game: &Game,
     checker: &Checker,
@@ -159,6 +207,70 @@ pub fn install(
     running: &dyn Fn() -> bool,
     back_up_saves: BackUpSaves,
     replace: bool,
+) -> Result<EmlInstallResult, InstallError> {
+    match checker.check(game, pin)? {
+        Eml::Current => return Ok(already_installed(pin)),
+        Eml::Dinput8 => return Err(InstallError::Dinput8),
+        Eml::Other if !replace => return Err(InstallError::Conflict),
+        Eml::Other | Eml::Missing => {}
+        // `check` reports what it can't tell as an error instead.
+        Eml::Unknown => return Err(anyhow!("couldn't tell which {DBGHELP} is installed").into()),
+    }
+    let as_is: Unpack = &|download, _| Ok(download.to_path_buf());
+    let occupied: Option<fn() -> InstallError> = if replace {
+        None
+    } else {
+        Some(|| InstallError::Conflict)
+    };
+    install_file(
+        game,
+        pin,
+        download,
+        running,
+        back_up_saves,
+        DBGHELP,
+        as_is,
+        occupied,
+    )
+}
+
+/// What installing `pin` did when it was already there.
+pub fn already_installed(pin: &Pin) -> EmlInstallResult {
+    EmlInstallResult {
+        version: pin.version.to_owned(),
+        backup: None,
+        saves_backup: None,
+        saves_skipped: Vec::new(),
+        installed: false,
+    }
+}
+
+/// Turns the checked download into the file to install, e.g. by extracting
+/// it from a zip into the given empty folder, and returns where that is.
+pub type Unpack<'a> = &'a dyn Fn(&Path, &Path) -> Result<PathBuf>;
+
+/// Downloads `pin`, checks its hash, unpacks it with `unpack` and puts the
+/// result in the game's folder as `name`. A file already there, even one
+/// that turned up during the download, is refused with `occupied`'s error,
+/// or moved to `mods-backup/` if that's `None`. The caller checks that the
+/// game isn't running before this; since the download can take minutes,
+/// `running` is asked again once it has been checked. Then, before anything
+/// in the game's folder changes, the save games are backed up with
+/// `back_up_saves`; if that fails, nothing is installed. Since the copy can
+/// take a while too, a game that started during it, or that `running` finds
+/// after it, installs nothing but keeps the saves backup. Any failure after
+/// the saves were backed up says where they went. Like an upload, this uses
+/// [`Game::staging_dir`], so it must not run at the same time as one.
+#[allow(clippy::too_many_arguments)]
+pub fn install_file(
+    game: &Game,
+    pin: &Pin,
+    download: Download,
+    running: &dyn Fn() -> bool,
+    back_up_saves: BackUpSaves,
+    name: &str,
+    unpack: Unpack,
+    occupied: Option<fn() -> InstallError>,
 ) -> Result<EmlInstallResult, InstallError> {
     let result = |(backup, saves_backup): (Option<PathBuf>, Option<saves::Backup>)| {
         let (saves_backup, saves_skipped) = match saves_backup {
@@ -173,100 +285,129 @@ pub fn install(
             installed: true,
         }
     };
-    match checker.check(game, pin)? {
-        Eml::Current => {
-            return Ok(EmlInstallResult {
-                installed: false,
-                ..result((None, None))
-            });
-        }
-        Eml::Dinput8 => return Err(InstallError::Dinput8),
-        Eml::Other if !replace => return Err(InstallError::Conflict),
-        Eml::Other | Eml::Missing => {}
-        // `check` reports what it can't tell as an error instead.
-        Eml::Unknown => return Err(anyhow!("couldn't tell which {DBGHELP} is installed").into()),
-    }
-
     let staging_root = game.staging_dir();
     fs::create_dir_all(&staging_root)
         .with_context(|| format!("creating {}", staging_root.display()))?;
     let staging = tempfile::Builder::new()
-        .prefix("eml-")
+        .prefix("dll-")
         .tempdir_in(&staging_root)
         .context("creating a folder to download into")?;
-    let result =
-        install_from(game, pin, download, running, back_up_saves, staging.path()).map(result);
+    let steps = Steps {
+        game,
+        pin,
+        download,
+        running,
+        back_up_saves,
+        name,
+        unpack,
+        occupied,
+    };
+    let result = steps.run(staging.path()).map(result);
     drop(staging);
     let _ = fs::remove_dir(&staging_root);
     result
 }
 
-/// Returns where the old `dbghelp.dll` and the saves were backed up.
-fn install_from(
-    game: &Game,
-    pin: &Pin,
+/// What [`install_file`] was given.
+struct Steps<'a> {
+    game: &'a Game,
+    pin: &'a Pin,
     download: Download,
-    running: &dyn Fn() -> bool,
-    back_up_saves: BackUpSaves,
-    staging: &Path,
-) -> Result<(Option<PathBuf>, Option<saves::Backup>), InstallError> {
-    let new = staging.join(DBGHELP);
-    download(&pin.url, &new, MAX_DOWNLOAD_BYTES).map_err(InstallError::Download)?;
-    let hash = sha256_of(&new)?;
-    if hash != pin.sha256 {
-        return Err(InstallError::Download(anyhow!(
-            "the download from {} isn't EML v{}: its SHA-256 is {}, not {}",
-            pin.url,
-            pin.version,
-            hex(&hash),
-            hex(&pin.sha256)
-        )));
-    }
-    // Not while the game might be writing the saves.
-    if running() {
-        return Err(InstallError::Running { saves_backup: None });
-    }
-    let saves_backup =
-        back_up_saves().context("backing up the save games failed, so EML wasn't installed")?;
-    // Even if the game has quit again, this backup isn't one to rely on.
-    if saves_backup.as_ref().is_some_and(|b| b.game_started) {
-        return Err(InstallError::Running { saves_backup });
-    }
-    // The saves backup stays whatever happens next, so a failure says
-    // where it is.
-    replace_dbghelp(game, running, &new)
-        .map(|backup| (backup, saves_backup.clone()))
-        .map_err(|e| match (e, saves_backup) {
-            (InstallError::Running { .. }, saves_backup) => InstallError::Running { saves_backup },
-            (InstallError::Other(e), Some(b)) => InstallError::Other(e.context(format!(
-                "EML wasn't installed, but the save games were backed up to {}",
-                b.dir.display()
-            ))),
-            (e, _) => e,
-        })
+    running: &'a dyn Fn() -> bool,
+    back_up_saves: BackUpSaves<'a>,
+    name: &'a str,
+    unpack: Unpack<'a>,
+    occupied: Option<fn() -> InstallError>,
 }
 
-/// Moves `new` into the game's folder as `dbghelp.dll`, backing up the
-/// old one, and returns where that went.
-fn replace_dbghelp(
+impl Steps<'_> {
+    /// Returns where the old file and the saves were backed up.
+    fn run(
+        &self,
+        staging: &Path,
+    ) -> Result<(Option<PathBuf>, Option<saves::Backup>), InstallError> {
+        let pin = self.pin;
+        let fetched = staging.join("download");
+        (self.download)(&pin.url, &fetched, MAX_DOWNLOAD_BYTES).map_err(InstallError::Download)?;
+        let hash = sha256_of(&fetched)?;
+        if hash != pin.sha256 {
+            return Err(InstallError::Download(anyhow!(
+                "the download from {} isn't {} v{}: its SHA-256 is {}, not {}",
+                pin.url,
+                pin.name,
+                pin.version,
+                hex(&hash),
+                hex(&pin.sha256)
+            )));
+        }
+        let unpacked = staging.join("unpacked");
+        fs::create_dir(&unpacked).with_context(|| format!("creating {}", unpacked.display()))?;
+        let new = (self.unpack)(&fetched, &unpacked)?;
+        // Not while the game might be writing the saves.
+        if (self.running)() {
+            return Err(InstallError::Running { saves_backup: None });
+        }
+        // The caller looked before the download, which can take minutes.
+        if let Some(occupied) = self.occupied
+            && self.game.root.join(self.name).exists()
+        {
+            return Err(occupied());
+        }
+        let saves_backup = (self.back_up_saves)().with_context(|| {
+            format!(
+                "backing up the save games failed, so {} wasn't installed",
+                pin.name
+            )
+        })?;
+        // Even if the game has quit again, this backup isn't one to rely on.
+        if saves_backup.as_ref().is_some_and(|b| b.game_started) {
+            return Err(InstallError::Running { saves_backup });
+        }
+        // The saves backup stays whatever happens next, so a failure says
+        // where it is.
+        let replace = self.occupied.is_none();
+        replace_file(self.game, self.running, &new, self.name, replace)
+            .map(|backup| (backup, saves_backup.clone()))
+            .map_err(|e| match (e, saves_backup) {
+                (InstallError::Running { .. }, saves_backup) => {
+                    InstallError::Running { saves_backup }
+                }
+                (InstallError::Other(e), Some(b)) => InstallError::Other(e.context(format!(
+                    "{} wasn't installed, but the save games were backed up to {}",
+                    pin.name,
+                    b.dir.display()
+                ))),
+                (e, _) => e,
+            })
+    }
+}
+
+/// Moves `new` into the game's folder as `name`, backing up the old file,
+/// and returns where that went. Without `replace`, an old file is an error.
+fn replace_file(
     game: &Game,
     running: &dyn Fn() -> bool,
     new: &Path,
+    name: &str,
+    replace: bool,
 ) -> Result<Option<PathBuf>, InstallError> {
-    // The saves copy can take a while, and EML mustn't go in under a
+    // The saves copy can take a while, and no DLL may go in under a
     // running game.
     if running() {
         return Err(InstallError::Running { saves_backup: None });
     }
 
-    let path = game.root.join(DBGHELP);
+    let path = game.root.join(name);
     let backup = if path.exists() {
+        if !replace {
+            return Err(anyhow!("a {name} turned up meanwhile, and it's left alone").into());
+        }
         Some(back_up(game, &path)?)
     } else {
         None
     };
     if let Err(e) = mods::rename(new, &path) {
-        let mut msg = format!("moving the new {DBGHELP} into {}: {e}", game.root.display());
+        let mut msg = format!("moving the new {name} into {}: {e}", game.root.display());
         if let Some(b) = &backup
             && mods::rename(b, &path).is_err()
         {
@@ -280,8 +421,8 @@ fn replace_dbghelp(
     Ok(backup)
 }
 
-/// Moves the old `dbghelp.dll` into `mods-backup/` and returns where it
-/// went.
+/// Moves the old file at `path`, e.g. `dbghelp.dll`, into `mods-backup/`
+/// as `dbghelp-<time>.dll` and returns where it went.
 fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
     let backups = game.backup_dir();
     fs::create_dir_all(&backups).with_context(|| format!("creating {}", backups.display()))?;
@@ -289,14 +430,17 @@ fn back_up(game: &Game, path: &Path) -> Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut to = backups.join(format!("dbghelp-{secs}.dll"));
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    let mut to = backups.join(format!("{stem}-{secs}.{ext}"));
     let mut n = 1;
     while to.exists() {
-        to = backups.join(format!("dbghelp-{secs}-{n}.dll"));
+        to = backups.join(format!("{stem}-{secs}-{n}.{ext}"));
         n += 1;
     }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     mods::rename(path, &to)
-        .with_context(|| format!("moving the old {DBGHELP} to {}", to.display()))?;
+        .with_context(|| format!("moving the old {name} to {}", to.display()))?;
     Ok(to)
 }
 
@@ -357,7 +501,7 @@ fn run_curl(url: &str, dest: &Path, max: u64, revoke: bool) -> Result<Result<(),
     let out = match cmd.output() {
         Ok(out) => out,
         Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(
-            "curl wasn't found on the PC, and it's needed to download EML. Windows 10 and 11 come with it; on Linux, install your distribution's curl package"
+            "curl wasn't found on the PC, and it's needed to download EML and the ASI loader. Windows 10 and 11 come with it; on Linux, install your distribution's curl package"
         ),
         Err(e) => return Err(e).context("running curl"),
     };
@@ -414,12 +558,12 @@ fn sha256_of(path: &Path) -> Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Parses 64 hex digits, at compile time for [`SHA256`].
-const fn hex32(s: &str) -> [u8; 32] {
+pub(crate) const fn hex32(s: &str) -> [u8; 32] {
     const fn digit(c: u8) -> u8 {
         match c {
             b'0'..=b'9' => c - b'0',
@@ -456,6 +600,7 @@ pub(crate) mod tests {
     /// A pin for [`FAKE_DLL`], which [`fake_download`] serves.
     pub fn fake_pin() -> Pin {
         Pin {
+            name: "EML",
             version: "9.9.9",
             url: "https://example.invalid/dbghelp.dll".to_owned(),
             sha256: Sha256::digest(FAKE_DLL).into(),
@@ -828,7 +973,7 @@ pub(crate) mod tests {
 
     /// Serves `body` over HTTP on a free port of 127.0.0.1, to every
     /// request, and returns the port.
-    fn serve(body: Vec<u8>) -> u16 {
+    pub fn serve(body: Vec<u8>) -> u16 {
         use std::io::Write as _;
         use std::net::TcpListener;
 
@@ -880,6 +1025,51 @@ pub(crate) mod tests {
         let checker = Checker::default();
         install(&game, &checker, &pin, curl, &stopped, &no_saves, false).unwrap();
         assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
+    }
+
+    fn download_while_another_dll_turns_up(url: &str, dest: &Path, max: u64) -> Result<()> {
+        let root = dest.ancestors().find(|d| d.join("game-root").exists());
+        fs::write(root.unwrap().join(DBGHELP), "MZ other")?;
+        fake_download(url, dest, max)
+    }
+
+    #[test]
+    fn asks_before_replacing_a_dbghelp_that_turns_up_during_the_download() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join("game-root"), "").unwrap();
+        let install = |replace| {
+            install(
+                &game,
+                &Checker::default(),
+                &fake_pin(),
+                download_while_another_dll_turns_up,
+                &stopped,
+                &no_saves,
+                replace,
+            )
+        };
+        let e = install(false).unwrap_err();
+        assert!(matches!(e, InstallError::Conflict), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ other");
+        assert!(install(true).unwrap().backup.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_dinput8_counts_as_eml() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, game) = game();
+        let path = game.root.join(DINPUT8);
+        fs::write(&path, "MZ").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&path).is_ok() {
+            return; // Root can read it anyway.
+        }
+        let checker = Checker::default();
+        assert!(checker.asi_loader(&game).is_err());
+        assert_eq!(checker.check(&game, &fake_pin()).unwrap(), Eml::Dinput8);
+        fs::write(game.root.join(DBGHELP), "MZ other").unwrap();
+        assert_eq!(checker.check(&game, &fake_pin()).unwrap(), Eml::Dinput8);
     }
 
     #[test]

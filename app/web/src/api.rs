@@ -23,9 +23,9 @@ const UPLOAD_TIMEOUT_MS: i32 = 15 * 60 * 1000;
 /// Copying the save games, which can be hundreds of MB with several
 /// worlds and Steam Cloud's copies, on a slow disk.
 const SAVES_TIMEOUT_MS: i32 = 5 * 60 * 1000;
-/// Installing EML means the PC downloads about 20 MB first, which curl on
-/// the server gives up on after 10 minutes, and then backs up the save
-/// games.
+/// Installing EML or the ASI loader means the PC downloads up to 20 MB
+/// first, which curl on the server gives up on after 10 minutes, and then
+/// backs up the save games.
 const EML_TIMEOUT_MS: i32 = 11 * 60 * 1000 + SAVES_TIMEOUT_MS;
 
 /// A request that failed: the server's error, or the network's (status 0).
@@ -289,10 +289,30 @@ pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
         read_json::<EmlInstallResult>,
     )
     .await?;
+    Ok(Some(installed_note("EML", r)))
+}
+
+/// Has the server download and install the Ultimate ASI Loader.
+pub async fn install_asi_loader() -> Result<Option<String>, Failure> {
+    let r = send(
+        EML_TIMEOUT_MS,
+        |s| {
+            Request::post("/api/asi-loader/install")
+                .abort_signal(Some(s))
+                .build()
+        },
+        read_json::<EmlInstallResult>,
+    )
+    .await?;
+    Ok(Some(installed_note("The Ultimate ASI Loader", r)))
+}
+
+/// What the page says about installing `name`, e.g. `EML`.
+fn installed_note(name: &str, r: EmlInstallResult) -> String {
     if !r.installed {
-        return Ok(Some(format!("EML v{} is already installed.", r.version)));
+        return format!("{name} v{} is already installed.", r.version);
     }
-    let mut note = format!("Installed EML v{}.", r.version);
+    let mut note = format!("Installed {name} v{}.", r.version);
     match r.saves_backup {
         Some(saves) => {
             note.push_str(&format!(" The save games were backed up to {saves} first."));
@@ -303,7 +323,7 @@ pub async fn install_eml(replace: bool) -> Result<Option<String>, Failure> {
     if let Some(backup) = r.backup {
         note.push_str(&format!(" The old dbghelp.dll was moved to {backup}."));
     }
-    Ok(Some(note))
+    note
 }
 
 /// What the page says about the Steam Cloud copies left out of a saves

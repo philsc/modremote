@@ -17,6 +17,7 @@ use modremote_core::{
 };
 use serde::Deserialize;
 
+use crate::asi;
 use crate::auth::{Auth, LoginError, SetupError};
 use crate::backups::{self, OpenError};
 use crate::eml;
@@ -55,7 +56,10 @@ pub struct AppState {
     pub eml: Arc<eml::Checker>,
     /// The EML release that is installed. Tests use a fake one.
     pub eml_pin: eml::Pin,
-    /// How EML is downloaded. Tests don't use the network.
+    /// The Ultimate ASI Loader release that is installed.
+    pub asi_loader_pin: eml::Pin,
+    /// How EML and the ASI loader are downloaded. Tests don't use the
+    /// network.
     pub download: eml::Download,
     /// The name a reverse proxy on this PC serves the page under over
     /// HTTPS (`--proxied-as`), which the host check then lets through.
@@ -81,6 +85,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/mods/{folder}/disable", post(disable))
         .route("/api/mods/{folder}", delete(delete_mod))
         .route("/api/eml/install", post(install_eml))
+        .route("/api/asi-loader/install", post(install_asi_loader))
         .route("/api/saves/backup", post(back_up_saves))
         .route("/api/backups", get(list_backups))
         .route("/api/backups/file", get(download_backup_file))
@@ -504,24 +509,40 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
     let check = state.game_running;
     // Telling which EML is there may mean hashing it. If that fails, the
     // rest of the status is still worth showing.
-    let eml = {
+    let (eml, asi_loader) = {
         let state = state.clone();
-        tokio::task::spawn_blocking(move || match &state.game {
-            Some(game) => state.eml.check(game, &state.eml_pin),
-            None => Ok(modremote_core::Eml::Missing),
+        tokio::task::spawn_blocking(move || {
+            use modremote_core::{AsiLoader, Eml};
+            let Some(game) = &state.game else {
+                return (Eml::Missing, AsiLoader::Missing);
+            };
+            let eml = state.eml.check(game, &state.eml_pin).unwrap_or_else(|e| {
+                crate::log::info(format!("couldn't tell which EML is installed: {e:#}"));
+                Eml::Unknown
+            });
+            let asi_loader = state.eml.asi_loader(game).unwrap_or_else(|e| {
+                crate::log::info(format!(
+                    "couldn't tell whether the ASI loader is installed: {e:#}"
+                ));
+                AsiLoader::Unknown
+            });
+            (eml, asi_loader)
         })
         .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r)
         .unwrap_or_else(|e| {
-            crate::log::info(format!("couldn't tell which EML is installed: {e:#}"));
-            modremote_core::Eml::Unknown
+            crate::log::info(format!("couldn't check for EML and the ASI loader: {e}"));
+            (
+                modremote_core::Eml::Unknown,
+                modremote_core::AsiLoader::Unknown,
+            )
         })
     };
     Ok(Json(Status {
         game_dir: state.game.as_ref().map(|g| g.root.display().to_string()),
         eml,
         eml_version: state.eml_pin.version.to_owned(),
+        asi_loader,
+        asi_loader_version: state.asi_loader_pin.version.to_owned(),
         game_running: tokio::task::spawn_blocking(check).await.unwrap_or(false),
         windows: cfg!(windows),
         save_backups_dir: state.save_backups_dir.display().to_string(),
@@ -681,6 +702,54 @@ async fn install_eml(
     headers: HeaderMap,
     Query(query): Query<UploadQuery>,
 ) -> ApiResult<Json<EmlInstallResult>> {
+    install_dll(state, headers, move |state, game, back_up_saves| {
+        eml::install(
+            game,
+            &state.eml,
+            &state.eml_pin,
+            state.download,
+            // The download can take minutes, so the game is checked again
+            // before its folder changes.
+            &state.game_running,
+            back_up_saves,
+            query.replace,
+        )
+    })
+    .await
+}
+
+/// Downloads and installs the pinned Ultimate ASI Loader, unless another
+/// `dinput8.dll` is there.
+async fn install_asi_loader(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<EmlInstallResult>> {
+    install_dll(state, headers, |state, game, back_up_saves| {
+        asi::install(
+            game,
+            &state.eml,
+            &state.asi_loader_pin,
+            state.download,
+            &state.game_running,
+            back_up_saves,
+        )
+    })
+    .await
+}
+
+/// Runs `install`, which installs EML or the ASI loader, while nothing
+/// else changes and the game isn't running, and says what went wrong.
+async fn install_dll(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    install: impl FnOnce(
+        &AppState,
+        &Game,
+        eml::BackUpSaves,
+    ) -> Result<EmlInstallResult, eml::InstallError>
+    + Send
+    + 'static,
+) -> ApiResult<Json<EmlInstallResult>> {
     require_login(&state, &headers)?;
     // As with an upload, the lock goes with the install, which goes on even
     // if the client goes away.
@@ -693,17 +762,7 @@ async fn install_eml(
             let game = state.game.as_ref().expect("checked by require_stopped");
             let back_up_saves =
                 || saves::back_up(&state.saves, &state.save_backups_dir, &state.game_running);
-            eml::install(
-                game,
-                &state.eml,
-                &state.eml_pin,
-                state.download,
-                // The download can take minutes, so the game is checked
-                // again before its folder changes.
-                &state.game_running,
-                &back_up_saves,
-                query.replace,
-            )
+            install(&state, game, &back_up_saves)
         })
         .await
         .map_err(anyhow::Error::from)?
@@ -725,6 +784,13 @@ async fn install_eml(
             StatusCode::CONFLICT,
             format!(
                 "EML is already installed as {}, which is left alone",
+                eml::DINPUT8
+            ),
+        )),
+        Err(eml::InstallError::Taken) => Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "the game's folder has a {} that isn't the Ultimate ASI Loader, e.g. EML's or Kiln's, so the loader can't be installed by that name. It's left alone",
                 eml::DINPUT8
             ),
         )),
@@ -915,6 +981,15 @@ mod tests {
         state: Arc<AppState>,
     }
 
+    /// Serves the fake EML or the fake ASI loader, by the pin's URL.
+    fn fake_download(url: &str, dest: &std::path::Path, max: u64) -> anyhow::Result<()> {
+        if url == crate::asi::tests::fake_pin().url {
+            crate::asi::tests::fake_download(url, dest, max)
+        } else {
+            crate::eml::tests::fake_download(url, dest, max)
+        }
+    }
+
     fn harness(running: fn() -> bool) -> Harness {
         harness_proxied_as(running, Some(PROXIED_AS))
     }
@@ -938,7 +1013,8 @@ mod tests {
             changes: Default::default(),
             eml: Default::default(),
             eml_pin: crate::eml::tests::fake_pin(),
-            download: crate::eml::tests::fake_download,
+            asi_loader_pin: crate::asi::tests::fake_pin(),
+            download: fake_download,
             proxied_as: proxied_as.map(Into::into),
             saves: crate::saves::tests::fake_saves(tmp.path()),
             save_backups_dir: tmp.path().join("save-backups"),
@@ -1516,6 +1592,71 @@ mod tests {
         let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
         assert!(r.backup.is_some());
         assert_eq!(eml_status(&h, &c).await.eml, Eml::Current);
+    }
+
+    #[tokio::test]
+    async fn installs_the_asi_loader() {
+        use modremote_core::{AsiLoader, Eml};
+
+        let h = harness(|| false);
+        let install = || {
+            Request::post("/api/asi-loader/install")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, _, _) = h.send(PHONE, install()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let c = h.log_in().await;
+        let s = eml_status(&h, &c).await;
+        assert_eq!(s.asi_loader, AsiLoader::Missing);
+        assert_eq!(s.asi_loader_version, "8.8.8");
+
+        let (status, _, body) = h.send(PHONE, with(&c, install())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: EmlInstallResult = serde_json::from_str(&body).unwrap();
+        assert!(r.installed);
+        assert!(r.saves_backup.is_some());
+        let s = eml_status(&h, &c).await;
+        assert_eq!(s.asi_loader, AsiLoader::Installed);
+        // The loader isn't EML, which can still be installed.
+        assert_eq!(s.eml, Eml::Missing);
+        let (status, _, body) = h
+            .send(PHONE, with(&c, eml_install("/api/eml/install")))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let s = eml_status(&h, &c).await;
+        assert_eq!((s.eml, s.asi_loader), (Eml::Current, AsiLoader::Installed));
+
+        // Another tool's dinput8.dll is left alone.
+        std::fs::write(h.game.root.join("dinput8.dll"), "MZ Kiln").unwrap();
+        assert_eq!(eml_status(&h, &c).await.asi_loader, AsiLoader::Taken);
+        let (status, _, body) = h.send(PHONE, with(&c, install())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("left alone"), "{body}");
+        assert_eq!(
+            std::fs::read(h.game.root.join("dinput8.dll")).unwrap(),
+            b"MZ Kiln"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_asi_loader_waits_for_the_game_to_quit() {
+        let h = harness(|| true);
+        let c = h.log_in().await;
+        let (status, _, body) = h
+            .send(
+                PHONE,
+                with(
+                    &c,
+                    Request::post("/api/asi-loader/install")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!h.game.root.join("dinput8.dll").exists());
     }
 
     #[tokio::test]

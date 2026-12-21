@@ -1,6 +1,7 @@
 //! Mod Remote: a web page for managing the game mods on this PC from a
 //! phone. For now the game is Enshrouded, with mods for its EML loader.
 
+pub mod asi;
 pub mod auth;
 pub mod backups;
 pub mod eml;
@@ -118,6 +119,13 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
     if eml_pin.url != eml::URL {
         log::info(format!("downloading EML from {}", eml_pin.url));
     }
+    let asi_loader_pin = asi::pinned();
+    if asi_loader_pin.url != asi::URL {
+        log::info(format!(
+            "downloading the ASI loader from {}",
+            asi_loader_pin.url
+        ));
+    }
     let saves = saves::Locations::for_game(game_dir.as_deref().unwrap_or(std::path::Path::new("")));
     let state = Arc::new(routes::AppState {
         game: game_dir.map(mods::Game::new),
@@ -129,6 +137,7 @@ pub async fn serve(opts: Options, assets: &'static [Asset]) -> Result<()> {
         changes: Default::default(),
         eml: Default::default(),
         eml_pin,
+        asi_loader_pin,
         download: eml::curl,
         proxied_as: opts.proxied_as,
         saves,
