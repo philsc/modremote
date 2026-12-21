@@ -529,7 +529,13 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
             (eml, asi_loader)
         })
         .await
-        .map_err(anyhow::Error::from)?
+        .unwrap_or_else(|e| {
+            crate::log::info(format!("couldn't check for EML and the ASI loader: {e}"));
+            (
+                modremote_core::Eml::Unknown,
+                modremote_core::AsiLoader::Unknown,
+            )
+        })
     };
     Ok(Json(Status {
         game_dir: state.game.as_ref().map(|g| g.root.display().to_string()),

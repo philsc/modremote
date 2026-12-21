@@ -99,7 +99,16 @@ pub fn install(
             return Err(anyhow::anyhow!("couldn't tell what {DINPUT8} is").into());
         }
     }
-    eml::install_file(game, pin, download, running, back_up_saves, DINPUT8, &unzip)
+    eml::install_file(
+        game,
+        pin,
+        download,
+        running,
+        back_up_saves,
+        DINPUT8,
+        &unzip,
+        Some(|| InstallError::Taken),
+    )
 }
 
 /// Extracts `dinput8.dll` from the release's zip into `dest`.
@@ -298,6 +307,48 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(matches!(e, InstallError::Taken), "{e:?}");
         assert_eq!(fs::read(game.root.join(DINPUT8)).unwrap(), b"MZ EML");
+    }
+
+    fn download_while_another_dll_turns_up(url: &str, dest: &Path, max: u64) -> Result<()> {
+        let root = dest.ancestors().find(|d| d.join("game-root").exists());
+        fs::write(root.unwrap().join(DINPUT8), "MZ EML")?;
+        fake_download(url, dest, max)
+    }
+
+    #[test]
+    fn leaves_a_dinput8_that_turns_up_during_the_install_alone() {
+        // During the download, before the saves are backed up.
+        let (_tmp, game) = game();
+        fs::write(game.root.join("game-root"), "").unwrap();
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            download_while_another_dll_turns_up,
+            &stopped,
+            &|| panic!("the saves were backed up"),
+        )
+        .unwrap_err();
+        assert!(matches!(e, InstallError::Taken), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DINPUT8)).unwrap(), b"MZ EML");
+
+        // During the saves backup.
+        fs::remove_file(game.root.join(DINPUT8)).unwrap();
+        let e = install(
+            &game,
+            &Checker::default(),
+            &fake_pin(),
+            fake_download,
+            &stopped,
+            &|| {
+                fs::write(game.root.join(DINPUT8), "MZ EML")?;
+                Ok(None)
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{e:?}").contains("turned up"), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DINPUT8)).unwrap(), b"MZ EML");
+        assert!(!game.backup_dir().exists());
     }
 
     fn readme_only(_url: &str, dest: &Path, _max: u64) -> Result<()> {

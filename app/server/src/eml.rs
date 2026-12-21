@@ -125,16 +125,19 @@ pub struct Checker {
 impl Checker {
     /// EML as `dinput8.dll` counts unless `dbghelp.dll` is the pinned EML,
     /// since that name is for when another tool already uses `dbghelp.dll`.
-    /// The Ultimate ASI Loader by that name isn't EML.
+    /// The Ultimate ASI Loader by that name isn't EML. A `dinput8.dll` that
+    /// can't be read counts as EML, so that a second EML is never installed
+    /// next to it.
     pub fn check(&self, game: &Game, pin: &Pin) -> Result<Eml> {
         let dbghelp = self.check_dbghelp(game, pin);
         if matches!(dbghelp, Ok(Eml::Current)) {
             return dbghelp;
         }
-        if self.asi_loader(game)? == AsiLoader::Taken {
-            return Ok(Eml::Dinput8);
+        match self.asi_loader(game) {
+            Ok(AsiLoader::Taken) => Ok(Eml::Dinput8),
+            Err(_) if game.root.join(DINPUT8).is_file() => Ok(Eml::Dinput8),
+            _ => dbghelp,
         }
-        dbghelp
     }
 
     /// What `dbghelp.dll` is, leaving `dinput8.dll` out.
@@ -214,7 +217,21 @@ pub fn install(
         Eml::Unknown => return Err(anyhow!("couldn't tell which {DBGHELP} is installed").into()),
     }
     let as_is: Unpack = &|download, _| Ok(download.to_path_buf());
-    install_file(game, pin, download, running, back_up_saves, DBGHELP, as_is)
+    let occupied: Option<fn() -> InstallError> = if replace {
+        None
+    } else {
+        Some(|| InstallError::Conflict)
+    };
+    install_file(
+        game,
+        pin,
+        download,
+        running,
+        back_up_saves,
+        DBGHELP,
+        as_is,
+        occupied,
+    )
 }
 
 /// What installing `pin` did when it was already there.
@@ -233,16 +250,18 @@ pub fn already_installed(pin: &Pin) -> EmlInstallResult {
 pub type Unpack<'a> = &'a dyn Fn(&Path, &Path) -> Result<PathBuf>;
 
 /// Downloads `pin`, checks its hash, unpacks it with `unpack` and puts the
-/// result in the game's folder as `name`, moving a file already there to
-/// `mods-backup/`. The caller checks that the game isn't running before
-/// this; since the download can take minutes, `running` is asked again
-/// once it has been checked. Then, before anything in the game's folder
-/// changes, the save games are backed up with `back_up_saves`; if that
-/// fails, nothing is installed. Since the copy can take a while too, a
-/// game that started during it, or that `running` finds after it, installs
-/// nothing but keeps the saves backup. Any failure after the saves were
-/// backed up says where they went. Like an upload, this uses
+/// result in the game's folder as `name`. A file already there, even one
+/// that turned up during the download, is refused with `occupied`'s error,
+/// or moved to `mods-backup/` if that's `None`. The caller checks that the
+/// game isn't running before this; since the download can take minutes,
+/// `running` is asked again once it has been checked. Then, before anything
+/// in the game's folder changes, the save games are backed up with
+/// `back_up_saves`; if that fails, nothing is installed. Since the copy can
+/// take a while too, a game that started during it, or that `running` finds
+/// after it, installs nothing but keeps the saves backup. Any failure after
+/// the saves were backed up says where they went. Like an upload, this uses
 /// [`Game::staging_dir`], so it must not run at the same time as one.
+#[allow(clippy::too_many_arguments)]
 pub fn install_file(
     game: &Game,
     pin: &Pin,
@@ -251,6 +270,7 @@ pub fn install_file(
     back_up_saves: BackUpSaves,
     name: &str,
     unpack: Unpack,
+    occupied: Option<fn() -> InstallError>,
 ) -> Result<EmlInstallResult, InstallError> {
     let result = |(backup, saves_backup): (Option<PathBuf>, Option<saves::Backup>)| {
         let (saves_backup, saves_skipped) = match saves_backup {
@@ -280,6 +300,7 @@ pub fn install_file(
         back_up_saves,
         name,
         unpack,
+        occupied,
     };
     let result = steps.run(staging.path()).map(result);
     drop(staging);
@@ -296,6 +317,7 @@ struct Steps<'a> {
     back_up_saves: BackUpSaves<'a>,
     name: &'a str,
     unpack: Unpack<'a>,
+    occupied: Option<fn() -> InstallError>,
 }
 
 impl Steps<'_> {
@@ -325,6 +347,12 @@ impl Steps<'_> {
         if (self.running)() {
             return Err(InstallError::Running { saves_backup: None });
         }
+        // The caller looked before the download, which can take minutes.
+        if let Some(occupied) = self.occupied
+            && self.game.root.join(self.name).exists()
+        {
+            return Err(occupied());
+        }
         let saves_backup = (self.back_up_saves)().with_context(|| {
             format!(
                 "backing up the save games failed, so {} wasn't installed",
@@ -337,7 +365,8 @@ impl Steps<'_> {
         }
         // The saves backup stays whatever happens next, so a failure says
         // where it is.
-        replace_file(self.game, self.running, &new, self.name)
+        let replace = self.occupied.is_none();
+        replace_file(self.game, self.running, &new, self.name, replace)
             .map(|backup| (backup, saves_backup.clone()))
             .map_err(|e| match (e, saves_backup) {
                 (InstallError::Running { .. }, saves_backup) => {
@@ -354,12 +383,13 @@ impl Steps<'_> {
 }
 
 /// Moves `new` into the game's folder as `name`, backing up the old file,
-/// and returns where that went.
+/// and returns where that went. Without `replace`, an old file is an error.
 fn replace_file(
     game: &Game,
     running: &dyn Fn() -> bool,
     new: &Path,
     name: &str,
+    replace: bool,
 ) -> Result<Option<PathBuf>, InstallError> {
     // The saves copy can take a while, and no DLL may go in under a
     // running game.
@@ -369,6 +399,9 @@ fn replace_file(
 
     let path = game.root.join(name);
     let backup = if path.exists() {
+        if !replace {
+            return Err(anyhow!("a {name} turned up meanwhile, and it's left alone").into());
+        }
         Some(back_up(game, &path)?)
     } else {
         None
@@ -992,6 +1025,51 @@ pub(crate) mod tests {
         let checker = Checker::default();
         install(&game, &checker, &pin, curl, &stopped, &no_saves, false).unwrap();
         assert_eq!(checker.check(&game, &pin).unwrap(), Eml::Current);
+    }
+
+    fn download_while_another_dll_turns_up(url: &str, dest: &Path, max: u64) -> Result<()> {
+        let root = dest.ancestors().find(|d| d.join("game-root").exists());
+        fs::write(root.unwrap().join(DBGHELP), "MZ other")?;
+        fake_download(url, dest, max)
+    }
+
+    #[test]
+    fn asks_before_replacing_a_dbghelp_that_turns_up_during_the_download() {
+        let (_tmp, game) = game();
+        fs::write(game.root.join("game-root"), "").unwrap();
+        let install = |replace| {
+            install(
+                &game,
+                &Checker::default(),
+                &fake_pin(),
+                download_while_another_dll_turns_up,
+                &stopped,
+                &no_saves,
+                replace,
+            )
+        };
+        let e = install(false).unwrap_err();
+        assert!(matches!(e, InstallError::Conflict), "{e:?}");
+        assert_eq!(fs::read(game.root.join(DBGHELP)).unwrap(), b"MZ other");
+        assert!(install(true).unwrap().backup.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_dinput8_counts_as_eml() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, game) = game();
+        let path = game.root.join(DINPUT8);
+        fs::write(&path, "MZ").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&path).is_ok() {
+            return; // Root can read it anyway.
+        }
+        let checker = Checker::default();
+        assert!(checker.asi_loader(&game).is_err());
+        assert_eq!(checker.check(&game, &fake_pin()).unwrap(), Eml::Dinput8);
+        fs::write(game.root.join(DBGHELP), "MZ other").unwrap();
+        assert_eq!(checker.check(&game, &fake_pin()).unwrap(), Eml::Dinput8);
     }
 
     #[test]
