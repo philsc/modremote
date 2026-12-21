@@ -21,12 +21,17 @@ pub const WINDOWS_RESERVED: &[&str] = &[
     "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// One mod folder, enabled or not.
+/// One installed mod, enabled or not: an EML mod's folder, or an ASI mod's
+/// files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModInfo {
-    /// The folder's name, which the API identifies the mod by. EML expects
-    /// it to equal the manifest's `id`, but folders put there by hand may
-    /// differ.
+    /// Which loader loads it.
+    #[serde(default)]
+    pub kind: ModKind,
+    /// What the API identifies the mod by. For an EML mod, its folder's
+    /// name, which EML expects to equal the manifest's `id`, but folders
+    /// put there by hand may differ. For an ASI mod, its `.asi` file's
+    /// name without the extension, in lower case.
     pub folder: String,
     /// The manifest's `id`, if it could be read.
     pub id: Option<String>,
@@ -36,10 +41,23 @@ pub struct ModInfo {
     pub description: Option<String>,
     #[serde(default)]
     pub authors: Vec<String>,
-    /// Whether the folder is in `mods/`, where EML loads it from.
+    /// Whether the folder is in `mods/`, where EML loads it from, or an ASI
+    /// mod's `.asi` files aren't renamed to `.asi.disabled`.
     pub enabled: bool,
     /// Why the mod might not load, e.g. a missing or broken `mod.json`.
     pub problem: Option<String>,
+}
+
+/// The loader a mod is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModKind {
+    /// EML: a folder with a `mod.json` in `<game>/mods/`.
+    #[default]
+    Eml,
+    /// The Ultimate ASI Loader: `.asi` files, usually in `<game>/Scripts/`,
+    /// with any files of theirs.
+    Asi,
 }
 
 /// What the page needs before anyone logs in.
@@ -193,6 +211,25 @@ pub struct InstallResult {
     /// Those of them that replaced a mod with the same id, whose old copy
     /// was moved to `mods-backup/`.
     pub replaced: Vec<String>,
+    /// The files in the zip that weren't installed, e.g. a README, or the
+    /// ASI loader an ASI mod came with, by their paths in the zip.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    /// The settings files of an ASI mod that were kept, because they were
+    /// changed or written on the PC, rather than replaced with the zip's or
+    /// removed, by their paths in the game's folder.
+    #[serde(default)]
+    pub kept_settings: Vec<String>,
+    /// The other files that were replaced along with an ASI mod installed
+    /// by hand, by their paths in the game's folder. It isn't known whether
+    /// they were that mod's.
+    #[serde(default)]
+    pub replaced_files: Vec<String>,
+    /// The `.asi` files of a replaced ASI mod that the zip has none of the
+    /// same name for, so that they're only in `mods-backup/` now, by their
+    /// paths in the game's folder.
+    #[serde(default)]
+    pub removed_plugins: Vec<String>,
 }
 
 /// The body of every failed API request.
@@ -204,6 +241,11 @@ pub struct ApiError {
     /// install refused because another `dbghelp.dll` is there, that file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    /// The `.asi` files that replacing those mods removes, because the zip
+    /// has none of the same name. They may be another mod's main file, see
+    /// [`InstallResult::removed_plugins`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removes: Vec<String>,
 }
 
 /// Whether `pin` is acceptable as a new PIN: only digits,
@@ -268,6 +310,7 @@ mod tests {
         let e = ApiError {
             error: "x".into(),
             conflicts: vec![],
+            removes: vec![],
         };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"x"}"#);
         let back: ApiError = serde_json::from_str(r#"{"error":"x"}"#).unwrap();

@@ -298,19 +298,22 @@ mod tests {
 
     #[test]
     fn sets_up_logs_in_and_out() {
+        // Long, so that the random hex digits in the file don't contain it by
+        // chance, as they now and then do a 4-digit one.
+        let pin = "12345678901234567890";
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cfg/config.json");
         let auth = Auth::load(&path).unwrap();
         assert!(auth.needs_setup());
-        assert_eq!(auth.login_remote("1234"), Err(LoginError::NoPin));
+        assert_eq!(auth.login_remote(pin), Err(LoginError::NoPin));
 
-        let first = auth.set_pin("1234").unwrap();
+        let first = auth.set_pin(pin).unwrap();
         assert!(!auth.needs_setup());
         assert!(auth.check(&first));
         assert!(!auth.check("nonsense"));
 
         assert_eq!(auth.login_remote("9999"), Err(LoginError::WrongPin));
-        let second = auth.login_remote("1234").unwrap();
+        let second = auth.login_remote(pin).unwrap();
         assert!(auth.check(&second));
 
         // It all survives a restart.
@@ -322,7 +325,7 @@ mod tests {
         // The file has no PIN or token in it as such, though a short PIN
         // can be guessed from its hash (see `Stored`).
         let text = fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("1234") && !text.contains(&second));
+        assert!(!text.contains(pin) && !text.contains(&second));
 
         // Only a reset lets a new PIN be set, and it logs everyone out.
         assert!(matches!(auth.set_pin("5678"), Err(SetupError::PinSet)));

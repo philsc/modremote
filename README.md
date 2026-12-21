@@ -11,8 +11,16 @@ the PC and serves a page on your home network. From that page you can:
 - delete mods
 - back up the save games, and look through and download the backups
 
-It works with mods for [EML](https://brabb3l.github.io/kfc-parser/eml/), the
-Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
+It works with two kinds of mods:
+
+- **EML mods**, for [EML](https://brabb3l.github.io/kfc-parser/eml/), the
+  Enshrouded Mod Loader: folders with a `mod.json` in `<game>/mods/`.
+- **ASI mods**, for the
+  [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader):
+  `.asi` files, usually in `<game>/Scripts/`, with any files of theirs. See
+  [ASI mods](#asi-mods) below.
+
+For EML mods:
 
 - **Turning a mod off** moves its folder to `<game>/mods-disabled/`, which EML
   doesn't read. EML has no list of enabled mods of its own.
@@ -22,7 +30,8 @@ Enshrouded Mod Loader. Mods are folders with a `mod.json` in `<game>/mods/`.
   there once you don't need them.
 - **While Enshrouded is running**, changes are refused, because the game only
   reads mods when it starts.
-- **Shroudtopia mods** are not supported.
+- **Shroudtopia mods** and **Kiln mods** are not supported. For a mod
+  with several downloads, upload the one for EML or the ASI loader.
 
 ### Installing EML
 
@@ -43,6 +52,84 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
   also goes by `dinput8.dll`, isn't taken for EML.
 - The save games are backed up first (see below). If that fails, EML isn't
   installed.
+
+### ASI mods
+
+An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
+
+- **Where its files go:** the zip's `Scripts` or `plugins` folders keep
+  their layout, also inside a folder named after the mod. A zip with just an
+  `.asi` file goes into `<game>/Scripts/`, with the files and folders next
+  to it. These are left out:
+  - directly in the `Scripts` or `plugins` folder, or next to a lone `.asi`
+    file: READMEs, `.txt` files and other documents not named after an
+    `.asi` file in the zip, and a `fomod` folder, which is for mod managers.
+    Many zips have these under the same names, and two mods can't share a
+    file.
+  - next to a lone `.asi` file: DLLs and programs, e.g. a copy of the ASI
+    loader, and `.asi` files in the folders next to it, which may be other
+    variants of the mod.
+  - `Scripts` or `plugins` folders without an `.asi` file that aren't next
+    to the one with the mod's, e.g. `Optional/Scripts`, which may be a
+    preset.
+  - the loader's own `global.ini`, which it reads directly in `Scripts` or
+    `plugins`. A mod's file of that name further down is installed.
+  - anywhere in the zip: `.asi.disabled` files, and `.cxx` files, which
+    aren't supported: the ASI loader would compile and run them, also with
+    the mod turned off.
+
+  The page names what was left out, except for the metadata that macOS adds
+  to zips. A zip with an `.asi` file next to a `Scripts` or `plugins` folder,
+  made to be extracted into the game's folder, is refused. So is one with
+  `.asi` files in the `Scripts` or `plugins` folders of different folders,
+  e.g. `Fast/Scripts` and `Slow/Scripts`: they may be variants of the mod,
+  and the ASI loader would load all of them. Other zips that may
+  have variants of the mod are refused too:
+  - if two `.asi` files in those folders have the same name, e.g.
+    `Scripts/Mod.asi` and `Scripts/Optional/Mod.asi`.
+  - if another `.asi` file is as near the top as the folder that has `Scripts`
+    or `plugins` in it, or nearer, e.g. `Mod.asi` and
+    `Optional/Scripts/Mod.asi`.
+  - if there's neither folder, and the `.asi` files nearest the top are in
+    different folders, e.g. `Fast/Mod.asi` and `Slow/Mod.asi`.
+
+- **Never overwrites** a file that isn't the mod's own: the upload is
+  refused instead, also if the file is another mod's and is missing. A
+  settings file named after the mod's `.asi` file, e.g. one the mod wrote
+  when it ran, doesn't stop the upload: it's kept, and is part of the mod
+  from then on, also if the zip has no such file, so deleting the mod
+  deletes it. A settings file with any other name is kept the same way if
+  the zip has it too, and it's in a subfolder of `Scripts` or `plugins`
+  that only this mod uses: one with its files in it, or named after its
+  `.asi` file. The other exception is replacing a mod you put there by hand:
+  Mod Remote can't know which files were its, so files the new version also
+  has are replaced (settings files are kept) and are part of the mod from
+  then on. The page names them. A file named after another mod's `.asi` file
+  still stops the upload.
+- **What was installed** is recorded in `<game>/.modremote-asi/`, so that
+  deleting the mod deletes its files. An ASI mod you put there by hand
+  is listed too, by its `.asi` file; deleting it deletes just that file.
+- **Turning a mod off** renames its `.asi` files to `.asi.disabled`, which
+  the loader skips. Its settings stay where they are. If a file is there
+  under both names, the page says so, and the mod can't be turned off until
+  you delete one of them.
+- **If an `.asi` file goes missing**, e.g. because antivirus software removed
+  it, the page says so. Upload the mod again to bring it back.
+- **Uploading a mod you already have** (an `.asi` file of the same name)
+  asks before replacing it. The old copy goes to
+  `<game>/mods-backup/asi-<name>-<time>/`. A settings file (`.ini`, `.cfg`,
+  `.json` and the like) you changed since it was installed is kept, and so
+  is every settings file of a mod you installed by hand; the new version's
+  copy, if it has one, isn't installed then. If the new version's `.asi`
+  file goes into another folder, the kept settings files named after it
+  move there too. A zip that shares an `.asi` file with a mod, e.g. a
+  helper, but lacks the one that mod is named after isn't a version of it:
+  the upload is refused, and you'd have to delete that mod first.
+  If replacing removes an `.asi` file that the zip has none of the same name
+  for, the page names it when it asks. It may be another mod's: if you
+  install a helper by itself first, a mod that comes with it is listed under
+  the helper's name, and so another mod with the same helper would replace
+  it.
 
 ### Installing the Ultimate ASI Loader
 
@@ -307,6 +394,7 @@ Layout:
 - `app/server`: the axum server. The main modules:
   - `mods.rs`: listing, turning mods on and off, deleting.
   - `install.rs`: installing from zips.
+  - `asi_mods.rs`: ASI mods.
   - `auth.rs`: the PIN and sessions.
   - `eml.rs`, `asi.rs`: installing EML and the Ultimate ASI Loader.
   - `saves.rs`: backing up the save games.

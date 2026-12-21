@@ -1,7 +1,9 @@
 //! Mod Remote: a web page for managing the game mods on this PC from a
-//! phone. For now the game is Enshrouded, with mods for its EML loader.
+//! phone. For now the game is Enshrouded, with mods for EML and the
+//! Ultimate ASI Loader.
 
 pub mod asi;
+pub mod asi_mods;
 pub mod auth;
 pub mod backups;
 pub mod eml;

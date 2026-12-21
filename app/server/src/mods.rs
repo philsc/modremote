@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use modremote_core::ModInfo;
+use modremote_core::{ModInfo, ModKind};
 use serde::Deserialize;
 
 /// The fields of a `mod.json` that the page shows. EML requires more, but
@@ -184,7 +184,7 @@ pub fn rename_within(from: &Path, to: &Path, limit: Duration) -> io::Result<()> 
 
 /// The names of the folders in `dir`, or none if it doesn't exist. Hidden
 /// ones are left out.
-fn subdirs(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn subdirs(dir: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -220,6 +220,7 @@ fn mod_info(dir: &Path, folder: String, enabled: bool) -> ModInfo {
                 None
             };
             ModInfo {
+                kind: ModKind::Eml,
                 name: m
                     .name
                     .filter(|n| !n.trim().is_empty())
@@ -234,6 +235,7 @@ fn mod_info(dir: &Path, folder: String, enabled: bool) -> ModInfo {
             }
         }
         Err(e) => ModInfo {
+            kind: ModKind::Eml,
             name: folder.clone(),
             folder,
             id: None,

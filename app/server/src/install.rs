@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use modremote_core::{InstallResult, WINDOWS_RESERVED, valid_mod_id};
 
+use crate::asi_mods;
 use crate::mods::{self, Game, Manifest};
 
 /// The most a zip may hold once extracted. The biggest Enshrouded mods are
@@ -20,7 +21,12 @@ const MAX_ENTRIES: usize = 20_000;
 pub enum InstallError {
     /// Mods with these ids are already installed, and replacing them wasn't
     /// asked for.
-    Conflicts(Vec<String>),
+    Conflicts {
+        ids: Vec<String>,
+        /// The `.asi` files that replacing them would remove, see
+        /// [`InstallResult::removed_plugins`].
+        removes: Vec<String>,
+    },
     /// The zip isn't a mod that can be installed.
     Invalid(anyhow::Error),
     /// The PC couldn't do its part, e.g. write to the game's folder.
@@ -38,11 +44,12 @@ impl From<anyhow::Error> for InstallError {
     }
 }
 
-/// Installs every mod in the zip: each folder with a `mod.json`, at any
-/// depth. A mod that is already installed, in any folder, is refused unless
-/// `replace`, in which case its old copies are moved to `mods-backup/` and
-/// the new one takes their place, enabled unless every old copy was
-/// disabled.
+/// Installs every EML mod in the zip: each folder with a `mod.json`, at
+/// any depth. A mod that is already installed, in any folder, is refused
+/// unless `replace`, in which case its old copies are moved to
+/// `mods-backup/` and the new one takes their place, enabled unless every
+/// old copy was disabled. A zip without a `mod.json` but with an `.asi` file
+/// is an ASI mod, which [`asi_mods::install`] installs.
 ///
 /// The zip is extracted into [`Game::staging_dir`], which this empties
 /// first, so installs must not run at the same time.
@@ -87,10 +94,13 @@ fn install_from(
 
     let found = find_mods(staging)?;
     if found.is_empty() {
-        return Err(invalid(anyhow::anyhow!(
-            "the zip has no mod.json in it, so it isn't an EML mod (Shroudtopia mods aren't supported, and EML itself is installed with the button at the top of the page)"
-        )));
+        if asi_mods::has_plugin(staging)? {
+            return asi_mods::install(game, staging, replace);
+        }
+        return Err(invalid(anyhow::anyhow!(not_a_mod(staging)?)));
     }
+    // An ASI mod in the same zip isn't one this installs.
+    let left_out = asi_mods::plugins_outside(staging, &found)?;
     let mut mods = Vec::new();
     let mut ids = HashSet::new();
     for dir in found {
@@ -133,12 +143,19 @@ fn install_from(
         existing.push((id.clone(), copies, all_disabled));
     }
     if !conflicts.is_empty() && !replace {
-        return Err(InstallError::Conflicts(conflicts));
+        return Err(InstallError::Conflicts {
+            ids: conflicts,
+            removes: Vec::new(),
+        });
     }
 
     let mut result = InstallResult {
         installed: Vec::new(),
         replaced: Vec::new(),
+        left_out,
+        kept_settings: Vec::new(),
+        replaced_files: Vec::new(),
+        removed_plugins: Vec::new(),
     };
     for (id, dir) in mods {
         let (old, all_disabled) = existing
@@ -173,6 +190,29 @@ fn install_from(
         result.installed.push(id);
     }
     Ok(result)
+}
+
+/// Why the zip extracted into `staging`, which has no mod in it, isn't one.
+fn not_a_mod(staging: &Path) -> Result<&'static str> {
+    // Kiln's own mods go in `kiln/native/<mod>/`, next to a `native.json`.
+    let mut queue = vec![staging.to_path_buf()];
+    while let Some(dir) = queue.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "kiln" || name == "native.json" {
+                return Ok(
+                    "the zip is a mod for Kiln, which Mod Remote doesn't support. If the mod's page has another download, e.g. for the Ultimate ASI Loader or EML, upload that one instead",
+                );
+            }
+            if entry.file_type()?.is_dir() {
+                queue.push(entry.path());
+            }
+        }
+    }
+    Ok(
+        "the zip has no mod.json or .asi file in it, so it isn't an EML or ASI mod (Shroudtopia mods aren't supported, and EML and the ASI loader are installed with the buttons at the top of the page)",
+    )
 }
 
 /// Puts back the old copies of `id` that were `moved` away before its new
@@ -494,7 +534,7 @@ mod tests {
 
         let v2 = || zip_of(&[("mod.json", &manifest("bags", "2.0.0"))]);
         match install_zip(&game, v2(), false) {
-            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["bags"]),
+            Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["bags"]),
             r => panic!("{r:?}"),
         }
         assert_eq!(game.list().unwrap()[0].version.as_deref(), Some("1.0.0"));
@@ -526,7 +566,7 @@ mod tests {
 
         let zip = || zip_of(&[("mod.json", &manifest("bags", "2.0.0"))]);
         match install_zip(&game, zip(), false) {
-            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["bags"]),
+            Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["bags"]),
             r => panic!("{r:?}"),
         }
         let r = install_zip(&game, zip(), true).unwrap();
@@ -543,7 +583,7 @@ mod tests {
 
         let v2 = || zip_of(&[("mod.json", &manifest("better_bags", "2.0.0"))]);
         match install_zip(&game, v2(), false) {
-            Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["better_bags"]),
+            Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["better_bags"]),
             r => panic!("{r:?}"),
         }
         let r = install_zip(&game, v2(), true).unwrap();
@@ -572,7 +612,7 @@ mod tests {
                 ])
             };
             match install_zip(&game, zip(), false) {
-                Err(InstallError::Conflicts(ids)) => assert_eq!(ids, ["aaa", "zzz"]),
+                Err(InstallError::Conflicts { ids, .. }) => assert_eq!(ids, ["aaa", "zzz"]),
                 r => panic!("{r:?}"),
             }
             let r = install_zip(&game, zip(), true).unwrap();
@@ -636,6 +676,42 @@ mod tests {
         let e = invalid(install_zip(&game, zip_of(&[("dbghelp.dll", "MZ")]), false));
         assert!(e.contains("no mod.json"), "{e}");
         assert_eq!(fs::read_dir(game.enabled_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn installs_an_asi_mod() {
+        let (_tmp, game) = game();
+        let zip = zip_of(&[
+            ("Example/Scripts/Example.asi", "MZ"),
+            ("Example/readme.txt", "hi"),
+        ]);
+        let r = install_zip(&game, zip, false).unwrap();
+        assert_eq!(r.installed, ["Example"]);
+        assert_eq!(r.left_out, ["Example/readme.txt"]);
+        assert!(game.root.join("Scripts/Example.asi").is_file());
+        assert!(!game.staging_dir().exists());
+    }
+
+    #[test]
+    fn an_eml_zip_leaves_out_asi_files() {
+        let (_tmp, game) = game();
+        let zip = zip_of(&[
+            ("bags/mod.json", &manifest("bags", "1.0.0")),
+            ("bags/x.asi", "MZ"),
+            ("extra/Extra.asi", "MZ"),
+        ]);
+        let r = install_zip(&game, zip, false).unwrap();
+        assert_eq!(r.installed, ["bags"]);
+        assert_eq!(r.left_out, ["extra/Extra.asi"]);
+        assert!(!game.root.join("Scripts").exists());
+    }
+
+    #[test]
+    fn says_a_kiln_mod_isnt_supported() {
+        let (_tmp, game) = game();
+        let zip = zip_of(&[("kiln/native/Example/Example.dll", "MZ")]);
+        let e = invalid(install_zip(&game, zip, false));
+        assert!(e.contains("mod for Kiln"), "{e}");
     }
 
     #[test]

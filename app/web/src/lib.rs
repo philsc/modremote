@@ -7,7 +7,8 @@ mod backups;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use modremote_core::{
-    AsiLoader, Eml, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, PinRequest, Session, Status, valid_pin,
+    AsiLoader, Eml, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, ModKind, PinRequest, Session, Status,
+    valid_pin,
 };
 use wasm_bindgen::prelude::*;
 
@@ -387,6 +388,12 @@ fn Manager() -> impl IntoView {
     });
 
     let running = move || status.get().is_some_and(|s| s.game_running);
+    // Then ASI mods don't load. Unknown is said in the status bar.
+    let no_asi_loader = move || {
+        status
+            .get()
+            .is_some_and(|s| matches!(s.asi_loader, AsiLoader::Missing | AsiLoader::Taken))
+    };
     let no_game = move || status.get().is_some_and(|s| s.game_dir.is_none());
     // Until the first status arrives, it isn't known whether the game runs.
     let locked = move || busy.get() || status.get().is_none() || running() || no_game();
@@ -493,7 +500,7 @@ fn Manager() -> impl IntoView {
                     <label for="zip" class="button primary" class:disabled=locked>
                         {move || if busy.get() { "Working…" } else { "Upload a mod zip" }}
                     </label>
-                    <p class="muted">"An EML mod's zip, e.g. as downloaded from Nexus Mods."</p>
+                    <p class="muted">"An EML or ASI mod's zip, e.g. as downloaded from Nexus Mods."</p>
                 </section>
             </Show>
 
@@ -508,7 +515,14 @@ fn Manager() -> impl IntoView {
                         <ul class="mods">
                             {list
                                 .into_iter()
-                                .map(|m| view! { <ModCard m=m locked=Signal::derive(locked) change=change /> })
+                                .map(|m| view! {
+                                    <ModCard
+                                        m=m
+                                        locked=Signal::derive(locked)
+                                        no_asi_loader=Signal::derive(no_asi_loader)
+                                        change=change
+                                    />
+                                })
                                 .collect_view()}
                         </ul>
                     }
@@ -523,17 +537,21 @@ fn Manager() -> impl IntoView {
 fn ModCard(
     m: ModInfo,
     locked: Signal<bool>,
+    /// Whether the Ultimate ASI Loader is missing, so an ASI mod won't load.
+    no_asi_loader: Signal<bool>,
     change: impl Fn(Action) + Copy + 'static,
 ) -> impl IntoView {
     let folder = m.folder.clone();
     let enabled = m.enabled;
+    let asi = m.kind == ModKind::Asi;
+    let base = if asi { "/api/asi-mods" } else { "/api/mods" };
     let toggle = {
         let folder = folder.clone();
         move |_| {
             let folder = folder.clone();
             change(Box::pin(async move {
                 let action = if enabled { "disable" } else { "enable" };
-                api::post_empty(&format!("/api/mods/{}/{action}", api::encode(&folder))).await?;
+                api::post_empty(&format!("{base}/{}/{action}", api::encode(&folder))).await?;
                 Ok(None)
             }));
         }
@@ -541,17 +559,23 @@ fn ModCard(
     let name = m.name.clone();
     let switch_label = format!("Enable {name}");
     let remove = move |_| {
-        if !api::confirm(&format!("Delete {name}? Its folder is removed for good.")) {
+        let what = if asi {
+            "Its files are"
+        } else {
+            "Its folder is"
+        };
+        if !api::confirm(&format!("Delete {name}? {what} removed for good.")) {
             return;
         }
         let folder = folder.clone();
         let name = name.clone();
         change(Box::pin(async move {
-            api::delete(&format!("/api/mods/{}", api::encode(&folder))).await?;
+            api::delete(&format!("{base}/{}", api::encode(&folder))).await?;
             Ok(Some(format!("Deleted {name}.")))
         }));
     };
     let byline = [
+        asi.then(|| "ASI mod".to_owned()),
         m.version.as_ref().map(|v| format!("v{v}")),
         (!m.authors.is_empty()).then(|| format!("by {}", m.authors.join(", "))),
     ]
@@ -580,6 +604,12 @@ fn ModCard(
             </div>
             {m.description.clone().map(|d| view! { <p>{d}</p> })}
             {m.problem.clone().map(|p| view! { <p class="warning">"⚠ " {p}</p> })}
+            {move || {
+                (asi && no_asi_loader.get())
+                    .then(|| view! {
+                        <p class="warning">"⚠ The Ultimate ASI Loader isn't installed, so this mod won't load."</p>
+                    })
+            }}
             <div class="mod-foot">
                 <code class="muted">{m.folder.clone()}</code>
                 <button class="link danger" on:click=remove prop:disabled=move || locked.get()>"Delete"</button>
@@ -634,7 +664,7 @@ fn StatusBar(
         .into_any(),
         Eml::Missing => view! {
             <li class="bad eml">
-                "EML (the Enshrouded Mod Loader) isn't installed, so no mod will load."
+                "EML (the Enshrouded Mod Loader) isn't installed, so EML mods won't load."
                 <button class="primary" on:click=install(false) prop:disabled=move || locked.get()>
                     {format!("Install EML v{v}")}
                 </button>
@@ -764,6 +794,7 @@ mod tests {
             status,
             message: message.into(),
             conflicts: Vec::new(),
+            removes: Vec::new(),
         };
         assert_eq!(
             stale_reason(failure(0, "The server didn't answer in time.")),
