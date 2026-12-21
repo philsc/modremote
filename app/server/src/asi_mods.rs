@@ -291,9 +291,12 @@ pub fn list(game: &Game) -> Result<Vec<AsiMod>> {
     let mut owners: HashMap<String, String> = HashMap::new();
     for (id, record) in records(game)? {
         let mut plugins = Vec::new();
+        // The `.asi` file the mod is named after isn't always the first one.
         let mut name = None;
         for f in record.files.iter().filter(|f| is_plugin(&f.path)) {
-            name.get_or_insert_with(|| stem(&f.path).to_owned());
+            if name.is_none() || stem(&f.path).to_lowercase() == id {
+                name = Some(stem(&f.path).to_owned());
+            }
             owners.insert(f.path.to_ascii_lowercase(), id.clone());
             let path = path_in(&game.root, &f.path);
             if path.is_file() {
@@ -450,20 +453,30 @@ struct Layout {
     left_out: Vec<String>,
 }
 
+/// Whether a file is a document, e.g. a README, going by its name.
+fn is_document(name: &str) -> bool {
+    if is_plugin(name) {
+        return false;
+    }
+    let name = name.to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    ["md", "pdf", "url", "html", "htm"].contains(&ext)
+        || ["readme", "license", "licence", "changelog"]
+            .iter()
+            .any(|p| name.starts_with(p))
+}
+
 /// Whether a file next to a bare `.asi` file in a zip goes with it:
 /// not a DLL or program, which may be the loader, nor a document.
 fn goes_with_plugin(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-    !(["dll", "exe", "md", "pdf", "url", "html", "htm"].contains(&ext)
-        || ["readme", "license", "licence", "changelog"]
-            .iter()
-            .any(|p| name.starts_with(p)))
+    let lower = name.to_ascii_lowercase();
+    !(lower.ends_with(".dll") || lower.ends_with(".exe") || is_document(name))
 }
 
 /// Where the files of the zip extracted into `staging` go. The `scripts`
 /// and `plugins` folders in it keep their layout, at any depth, e.g. in a
-/// folder named after the mod. Without them, the `.asi` file nearest the
+/// folder named after the mod, except that documents directly in them are
+/// left out: every mod's README would go to the same place. Without them, the `.asi` file nearest the
 /// top goes into `Scripts`, with the files and folders next to it, but not
 /// `.asi` files in those folders: they may be alternatives to it, and the
 /// loader would load them too. The rest is left out. A zip with an `.asi` file next to such a folder is refused:
@@ -512,7 +525,11 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
         .any(|(parts, _)| is_plugin(&parts.join("/")))
     {
         for (parts, i) in in_roots {
-            placed.push((parts, join(&target(&parts[i]), &parts[i + 1..].join("/"))));
+            let rest = &parts[i + 1..];
+            if matches!(rest, [name] if is_document(name)) {
+                continue;
+            }
+            placed.push((parts, join(&target(&parts[i]), &rest.join("/"))));
         }
     } else {
         let Some(top) = all
@@ -706,6 +723,18 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
     for rel in targets {
         let dest = path_in(&game.root, rel);
         let there = dest.exists() || (is_plugin(rel) && off(&dest).exists());
+        // Also if it's missing: deleting either mod would delete it.
+        if let Some((other, false)) = owners.get(&rel.to_ascii_lowercase()) {
+            return Err(InstallError::Invalid(if there {
+                anyhow!(
+                    "{rel} is already in the game's folder, as part of the ASI mod {other}, so nothing was installed"
+                )
+            } else {
+                anyhow!(
+                    "{rel} is part of the ASI mod {other}, though it's missing from the game's folder, so nothing was installed; delete {other} first to install this mod"
+                )
+            }));
+        }
         if !there {
             continue;
         }
@@ -715,12 +744,8 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             )));
         }
         match owners.get(&rel.to_ascii_lowercase()) {
-            Some((other, false)) => {
-                return Err(InstallError::Invalid(anyhow!(
-                    "{rel} is already in the game's folder, as part of the ASI mod {other}, so nothing was installed"
-                )));
-            }
-            Some((_, true)) => {}
+            // The old copy's; other mods' were refused above.
+            Some(_) => {}
             None if by_hand => old_files.push(rel.to_owned()),
             // The mod wrote it itself when it ran, or it's left from a copy
             // installed by hand. It's kept below.
@@ -1026,6 +1051,39 @@ mod tests {
     }
 
     #[test]
+    fn leaves_out_documents_directly_in_the_plugin_folder() {
+        let (_tmp, game) = game();
+        for name in ["A", "B"] {
+            let asi = format!("Scripts/{name}.asi");
+            let own = format!("Scripts/{name}/README.txt");
+            let files = &[
+                (asi.as_str(), "MZ"),
+                (own.as_str(), "read me"),
+                ("Scripts/README.txt", "read me"),
+                ("Scripts/notes.md", "notes"),
+            ];
+            let r = upload(&game, files, false).unwrap();
+            assert_eq!(r.left_out, ["Scripts/README.txt", "Scripts/notes.md"]);
+            assert!(exists(&game, &own));
+        }
+        assert!(!exists(&game, "Scripts/README.txt"));
+        assert_eq!(
+            summary(&game),
+            [("a".to_owned(), true), ("b".to_owned(), true)]
+        );
+
+        // A DLL may be one the mod needs, and an .asi is never a document.
+        let files = &[
+            ("Scripts/LicenseFix.asi", "MZ"),
+            ("Scripts/helper.dll", "MZ"),
+        ];
+        let r = upload(&game, files, false).unwrap();
+        assert!(r.left_out.is_empty());
+        assert!(exists(&game, "Scripts/LicenseFix.asi"));
+        assert!(exists(&game, "Scripts/helper.dll"));
+    }
+
+    #[test]
     fn uses_the_plugin_folder_that_is_there() {
         let (_tmp, game) = game();
         fs::create_dir_all(game.root.join("scripts")).unwrap();
@@ -1093,6 +1151,50 @@ mod tests {
         delete(&game, "alpha").unwrap();
         assert!(!exists(&game, "Scripts/Beta.asi.disabled"));
         assert_eq!(summary(&game), [("beta".to_owned(), true)]);
+    }
+
+    #[test]
+    fn is_named_after_its_main_asi() {
+        let (_tmp, game) = game();
+        let files = &[
+            ("Scripts/Addons/Extra.asi", "MZ extra"),
+            ("Scripts/Main.asi", "MZ"),
+        ];
+        let r = upload(&game, files, false).unwrap();
+        assert_eq!(r.installed, ["Main"]);
+        let mods = list(&game).unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].id, "main");
+        assert_eq!(mods[0].name, "Main");
+        let r = upload(&game, files, true).unwrap();
+        assert_eq!(r.replaced, ["Main"]);
+    }
+
+    #[test]
+    fn a_missing_file_is_still_its_mods() {
+        let (_tmp, game) = game();
+        let files = &[
+            ("Scripts/Alpha.asi", "MZ a"),
+            ("Scripts/Beta.asi", "MZ b"),
+            ("Scripts/data.bin", "data"),
+        ];
+        upload(&game, files, false).unwrap();
+        fs::remove_file(game.root.join("Scripts/Beta.asi")).unwrap();
+        fs::remove_file(game.root.join("Scripts/data.bin")).unwrap();
+        for files in [
+            &[("Scripts/Beta.asi", "MZ")][..],
+            &[("Scripts/Gamma.asi", "MZ"), ("Scripts/data.bin", "x")],
+        ] {
+            let e = invalid(upload(&game, files, false));
+            assert!(e.contains("part of the ASI mod Alpha"), "{e}");
+            assert!(e.contains("missing"), "{e}");
+        }
+        assert_eq!(summary(&game), [("alpha".to_owned(), true)]);
+
+        // The mod itself can still be uploaded again to bring them back.
+        upload(&game, files, true).unwrap();
+        assert!(exists(&game, "Scripts/Beta.asi"));
+        assert!(exists(&game, "Scripts/data.bin"));
     }
 
     #[test]
