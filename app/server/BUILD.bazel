@@ -46,8 +46,15 @@ rust_test(
     name = "server_test",
     size = "small",
     crate = ":server_lib",
-    # EML's real dbghelp.dll, which a test installs with curl.
-    data = ["@eml_dbghelp//file"],
-    env = {"EML_DBGHELP": "$(rootpath @eml_dbghelp//file)"},
+    # EML's real dbghelp.dll and the Ultimate ASI Loader's zip, which tests
+    # install with curl.
+    data = [
+        "@asi_loader_zip//file",
+        "@eml_dbghelp//file",
+    ],
+    env = {
+        "ASI_LOADER_ZIP": "$(rootpath @asi_loader_zip//file)",
+        "EML_DBGHELP": "$(rootpath @eml_dbghelp//file)",
+    },
     deps = all_crate_deps(normal_dev = True),
 )

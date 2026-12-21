@@ -39,13 +39,30 @@ Mod Remote, so a newer EML comes with a newer Mod Remote.
   `<game>/mods-backup/dbghelp-<time>.dll`.
 - If EML is installed as `dinput8.dll`, which EML's docs suggest when
   `dbghelp.dll` gives trouble or another tool uses it, it's left alone, and so
-  is any `dbghelp.dll` next to it.
+  is any `dbghelp.dll` next to it. The Ultimate ASI Loader (below), which
+  also goes by `dinput8.dll`, isn't taken for EML.
 - The save games are backed up first (see below). If that fails, EML isn't
   installed.
 
+### Installing the Ultimate ASI Loader
+
+Some mods are ASI mods: `.asi` files, which the
+[Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
+loads, rather than EML. It is a `dinput8.dll` next to `enshrouded.exe`, and
+works alongside EML. If it's missing, the page offers to install it the same
+way as EML: the PC downloads v10.1.4's `Ultimate-ASI-Loader-NoPDB_x64.zip`
+from
+[its GitHub release](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/tag/v10.1.4),
+checks it against the pinned SHA-256, backs up the save games and installs
+the `dinput8.dll` from it.
+
+- A loader you installed yourself counts, in any version.
+- If the game's folder has another tool's `dinput8.dll`, e.g. EML's or
+  Kiln's, it's left alone, and the page says that ASI mods won't load.
+
 ### Backing up save games
 
-Before EML is installed, and whenever you press **Back up save games** on the
+Before EML or the ASI loader is installed, and whenever you press **Back up save games** on the
 **Backups** tab, the save games are copied into a new folder,
 `saves-<UTC time>/` in `%LOCALAPPDATA%\modremote-save-backups` (on Linux,
 `~/.local/share/modremote-save-backups`), or in `save-backups` in the
@@ -236,6 +253,9 @@ systemctl --user enable --now modremote
    WINEDLLOVERRIDES="dbghelp=native,builtin" %command%
    ```
 
+   With the Ultimate ASI Loader, add `dinput8` too:
+   `WINEDLLOVERRIDES="dbghelp,dinput8=native,builtin" %command%`.
+
 To update, run the `install` line for `modremote` again, then
 `systemctl --user restart modremote`: the service keeps running the old
 program until it restarts.
@@ -288,6 +308,7 @@ Layout:
   - `mods.rs`: listing, turning mods on and off, deleting.
   - `install.rs`: installing from zips.
   - `auth.rs`: the PIN and sessions.
+  - `eml.rs`, `asi.rs`: installing EML and the Ultimate ASI Loader.
   - `saves.rs`: backing up the save games.
   - `backups.rs`: listing and downloading the backups.
   - `gamedir.rs`: finding the game through Steam.

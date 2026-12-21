@@ -70,6 +70,13 @@ pub struct Status {
     pub eml: Eml,
     /// The EML version the server installs, e.g. `0.2.0`.
     pub eml_version: String,
+    /// Whether the Ultimate ASI Loader, which ASI mods need, is in the
+    /// game's folder.
+    #[serde(default)]
+    pub asi_loader: AsiLoader,
+    /// The Ultimate ASI Loader version the server installs, e.g. `10.1.4`.
+    #[serde(default)]
+    pub asi_loader_version: String,
     /// Whether the game is running. It reads mods only when it starts, so
     /// the server refuses changes meanwhile.
     pub game_running: bool,
@@ -96,19 +103,40 @@ pub enum Eml {
     Other,
     /// `dinput8.dll` is there, the name EML's docs suggest if `dbghelp.dll`
     /// gives trouble or another tool uses it, and `dbghelp.dll` isn't the
-    /// pinned EML. The server leaves both alone.
+    /// pinned EML. The server leaves both alone. The Ultimate ASI Loader,
+    /// which also goes by that name, doesn't count.
     Dinput8,
     /// The server couldn't tell, e.g. because `dbghelp.dll` couldn't be
     /// read. Its log says why.
     Unknown,
 }
 
-/// What installing EML did.
+/// The Ultimate ASI Loader in the game's folder: a proxy `dinput8.dll`
+/// that loads ASI mods, `.asi` files in the game's `scripts` or `plugins`
+/// folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsiLoader {
+    /// There's no `dinput8.dll`.
+    #[default]
+    Missing,
+    /// `dinput8.dll` is the Ultimate ASI Loader, in any version.
+    Installed,
+    /// `dinput8.dll` is another tool's, e.g. EML or Kiln. The server leaves
+    /// it alone, so the ASI loader can't be installed.
+    Taken,
+    /// The server couldn't tell, e.g. because `dinput8.dll` couldn't be
+    /// read. Its log says why.
+    Unknown,
+}
+
+/// What installing EML or the Ultimate ASI Loader did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmlInstallResult {
     /// The version installed.
     pub version: String,
-    /// Where the `dbghelp.dll` it replaced was moved, if there was one.
+    /// Where the `dbghelp.dll` it replaced was moved, if there was one. The
+    /// ASI loader never replaces anything.
     pub backup: Option<String>,
     /// Where the save games were backed up first, if any were found.
     #[serde(default)]
@@ -118,7 +146,7 @@ pub struct EmlInstallResult {
     /// says why.
     #[serde(default)]
     pub saves_skipped: Vec<String>,
-    /// Whether EML was installed now, rather than already there, in which
+    /// Whether it was installed now, rather than already there, in which
     /// case nothing was backed up.
     #[serde(default)]
     pub installed: bool,
