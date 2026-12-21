@@ -69,6 +69,9 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   - next to a lone `.asi` file: DLLs and programs, e.g. a copy of the ASI
     loader, and `.asi` files in the folders next to it, which may be other
     variants of the mod.
+  - `Scripts` or `plugins` folders without an `.asi` file that aren't next
+    to the one with the mod's, e.g. `Optional/Scripts`, which may be a
+    preset.
   - anywhere in the zip: the loader's own `global.ini`, and `.asi.disabled`
     files.
 
@@ -101,6 +104,8 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   the loader skips. Its settings stay where they are. If a file is there
   under both names, the page says so, and the mod can't be turned off until
   you delete one of them.
+- **If an `.asi` file goes missing**, e.g. because antivirus software removed
+  it, the page says so. Upload the mod again to bring it back.
 - **Uploading a mod you already have** (an `.asi` file of the same name)
   asks before replacing it. The old copy goes to
   `<game>/mods-backup/asi-<name>-<time>/`. A settings file (`.ini`, `.cfg`,

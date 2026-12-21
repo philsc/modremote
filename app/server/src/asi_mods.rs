@@ -93,6 +93,21 @@ impl AsiMod {
         files
     }
 
+    /// The first `.asi` file its record lists that is there neither enabled
+    /// nor disabled.
+    fn missing_plugin(&self) -> Option<&str> {
+        let is_there = |rel: &str| {
+            self.plugins
+                .iter()
+                .any(|(p, _)| p.eq_ignore_ascii_case(rel))
+        };
+        self.record
+            .iter()
+            .flat_map(|r| &r.files)
+            .map(|f| f.path.as_str())
+            .find(|rel| is_plugin(rel) && !is_there(rel))
+    }
+
     pub fn info(&self) -> ModInfo {
         let shown = |rel: &str| rel.replace('/', std::path::MAIN_SEPARATOR_STR);
         let problem = if self.plugins.is_empty() {
@@ -102,6 +117,8 @@ impl AsiMod {
             Some(format!(
                 "both {rel} and {rel}{OFF} are there, so it can't be turned off; delete one of the two files"
             ))
+        } else if let Some(rel) = self.missing_plugin() {
+            Some(format!("{} is missing; upload the mod again", shown(rel)))
         } else if self.plugins.iter().any(|(_, on)| !on) && self.enabled() {
             Some("only some of its .asi files are on; turn it off and on again".to_owned())
         } else if let Some((rel, _)) = self.plugins.iter().find(|(p, _)| is_too_deep(p)) {
@@ -557,21 +574,23 @@ fn is_dll_or_program(name: &str) -> bool {
     lower.ends_with(".dll") || lower.ends_with(".exe")
 }
 
-/// Where the files of the zip extracted into `staging` go. The `scripts`
-/// and `plugins` folders in it keep their layout, at any depth, e.g. in a
-/// folder named after the mod, except for files that many zips have, see
-/// [`is_generic`], which are left out here and below. Without them,
-/// the `.asi` file nearest the top goes into `Scripts`, with the files and
+/// Where the files of the zip extracted into `staging` go. The `scripts` and
+/// `plugins` folders in it keep their layout, at any depth, e.g. in a folder
+/// named after the mod, except for files that many zips have, see
+/// [`is_generic`], which are left out here and below. Those in another
+/// folder than the ones with the `.asi` files are left out too: they may be
+/// e.g. optional presets or source code. Without `.asi` files in them, the
+/// `.asi` file nearest the top goes into `Scripts`, with the files and
 /// folders next to it, but not DLLs and programs next to it, which may be
-/// the loader, or `.asi` files in those folders: they may be
-/// alternatives to it, and the loader would load them too. The rest is left
-/// out, and so is every `.asi.disabled` file, which would be listed as a mod
-/// of its own. A zip with an `.asi` file next to such a folder is refused:
-/// it's made for the game's own folder, where uploads don't put files. So is
-/// one whose `scripts` and `plugins` folders with `.asi` files are in
-/// different folders: those may be variants of the mod, and the loader would
-/// load all of them. Without such folders, so is one whose `.asi` files
-/// nearest the top are in different folders: picking one would be a guess.
+/// the loader, or `.asi` files in those folders: they may be alternatives to
+/// it, and the loader would load them too. The rest is left out, and so is
+/// every `.asi.disabled` file, which would be listed as a mod of its own. A
+/// zip with an `.asi` file next to such a folder is refused: it's made for
+/// the game's own folder, where uploads don't put files. So is one whose
+/// `scripts` and `plugins` folders with `.asi` files are in different
+/// folders: those may be variants of the mod, and the loader would load all
+/// of them. Without such folders, so is one whose `.asi` files nearest the
+/// top are in different folders: picking one would be a guess.
 fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let all = walk(staging)?;
     // Uses a folder that is already there, in whatever case it has.
@@ -628,13 +647,17 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
         .map(|name| stem(name).to_lowercase())
         .collect();
     let mut placed: Vec<(&Vec<String>, String)> = Vec::new();
-    if in_roots
+    // The folder that every `Scripts` and `plugins` folder with an `.asi`
+    // file is in.
+    let mods_parent = in_roots
         .iter()
-        .any(|(parts, _)| is_plugin(&parts.join("/")))
-    {
+        .find(|(parts, _)| is_plugin(&parts.join("/")))
+        .map(|(parts, i)| parts[..*i].join("/"));
+    if let Some(mods_parent) = mods_parent {
         for (parts, i) in in_roots {
             let rest = &parts[i + 1..];
-            if is_generic(rest, &stems) {
+            if !parts[..i].join("/").eq_ignore_ascii_case(&mods_parent) || is_generic(rest, &stems)
+            {
                 continue;
             }
             placed.push((parts, join(&target(&parts[i]), &rest.join("/"))));
@@ -2052,6 +2075,39 @@ mod tests {
     }
 
     #[test]
+    fn leaves_out_plugin_folders_elsewhere_without_an_asi() {
+        let (_tmp, game) = game();
+        let files = &[
+            ("Main/Scripts/Mod.asi", "MZ"),
+            ("main/plugins/Mod.dat", "data"),
+            ("Hard preset/Scripts/Mod.ini", "hard=1"),
+            ("src/plugins/main.cpp", "int x;"),
+        ];
+        let mut r = upload(&game, files, false).unwrap();
+        r.left_out.sort();
+        assert_eq!(
+            r.left_out,
+            ["Hard preset/Scripts/Mod.ini", "src/plugins/main.cpp"]
+        );
+        assert!(exists(&game, "Scripts/Mod.asi"));
+        assert!(!exists(&game, "Scripts/Mod.ini"));
+        // Next to the .asi file's folder, whatever the case.
+        assert!(exists(&game, "plugins/Mod.dat"));
+        assert!(!exists(&game, "plugins/main.cpp"));
+        delete(&game, "mod").unwrap();
+
+        // An optional file for the same place doesn't stop the upload.
+        let files = &[
+            ("Scripts/Mod.asi", "MZ"),
+            ("Scripts/Mod.ini", "hard=0"),
+            ("Optional/Scripts/Mod.ini", "hard=1"),
+        ];
+        let r = upload(&game, files, false).unwrap();
+        assert_eq!(r.left_out, ["Optional/Scripts/Mod.ini"]);
+        assert_eq!(read(&game, "Scripts/Mod.ini"), "hard=0");
+    }
+
+    #[test]
     fn refuses_bare_variants_in_separate_folders() {
         let (_tmp, game) = game();
         for (a, b) in [
@@ -2178,6 +2234,24 @@ mod tests {
         fs::remove_file(game.root.join("Scripts/ExampleMod.asi")).unwrap();
         delete(&game, "examplemod").unwrap();
         assert!(list(&game).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_of_several_asi_files_missing_is_a_problem() {
+        let (_tmp, game) = game();
+        let files = &[("Scripts/Alpha.asi", "MZ a"), ("Scripts/Beta.asi", "MZ b")];
+        upload(&game, files, false).unwrap();
+        let problem = || find(&game, "alpha").unwrap().info().problem;
+        // Being off isn't being missing.
+        set_enabled(&game, "alpha", false).unwrap();
+        assert_eq!(problem(), None);
+        set_enabled(&game, "alpha", true).unwrap();
+
+        fs::remove_file(game.root.join("Scripts/Beta.asi")).unwrap();
+        let p = problem().unwrap();
+        assert!(p.contains("Beta.asi is missing"), "{p}");
+        upload(&game, files, true).unwrap();
+        assert_eq!(problem(), None);
     }
 
     #[test]
