@@ -64,7 +64,9 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   loader, and the loader's own `global.ini`, are left out, and the page
   names what was.
 - **Never overwrites** a file that isn't the mod's own: the upload is
-  refused instead.
+  refused instead. A settings file named after the mod's `.asi` file, e.g.
+  one the mod wrote when it ran, doesn't stop the upload: it's kept, and
+  is part of the mod from then on, so deleting the mod deletes it.
 - **What was installed** is recorded in `<game>/.modremote-asi/`, so that
   deleting the mod deletes its files. An ASI mod you put there by hand
   is listed too, by its `.asi` file; deleting it deletes just that file.
@@ -75,7 +77,7 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   `<game>/mods-backup/asi-<name>-<time>/`. A settings file (`.ini`, `.cfg`,
   `.json` and the like) you changed since it was installed is kept, and so
   is every settings file of a mod you installed by hand; the new version's
-  copy isn't installed then.
+  copy, if it has one, isn't installed then.
 
 ### Installing the Ultimate ASI Loader
 

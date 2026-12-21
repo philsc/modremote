@@ -279,8 +279,13 @@ fn upload_note(r: &InstallResult) -> String {
     }
     if !r.kept_settings.is_empty() {
         note.push_str(&format!(
-            " Kept your changed settings in {}; the old copy is in mods-backup.",
-            r.kept_settings.join(", ")
+            " Kept your settings in {}{}.",
+            r.kept_settings.join(", "),
+            if r.replaced.is_empty() {
+                ""
+            } else {
+                "; the old copy of the mod is in mods-backup"
+            }
         ));
     }
     if !r.left_out.is_empty() {
@@ -463,7 +468,16 @@ mod tests {
         };
         assert_eq!(
             upload_note(&r),
-            "Installed Example. Replaced Example. Kept your changed settings in Scripts/Example.ini; the old copy is in mods-backup. Left out of the zip: f1, f2, f3, f4, f5 and 2 more."
+            "Installed Example. Replaced Example. Kept your settings in Scripts/Example.ini; the old copy of the mod is in mods-backup. Left out of the zip: f1, f2, f3, f4, f5 and 2 more."
+        );
+        let r = InstallResult {
+            replaced: Vec::new(),
+            left_out: Vec::new(),
+            ..r
+        };
+        assert_eq!(
+            upload_note(&r),
+            "Installed Example. Kept your settings in Scripts/Example.ini."
         );
     }
 

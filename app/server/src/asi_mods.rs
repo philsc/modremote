@@ -149,6 +149,15 @@ fn is_settings(rel: &str) -> bool {
         .is_some_and(|(_, ext)| SETTINGS.contains(&ext))
 }
 
+/// Whether `rel` is a settings file named after one of the `.asi` files
+/// whose names without the extension, in lower case, are `stems`.
+fn is_settings_of(rel: &str, stems: &HashSet<String>) -> bool {
+    is_settings(rel)
+        && file_name(rel)
+            .rsplit_once('.')
+            .is_some_and(|(name, _)| stems.contains(&name.to_lowercase()))
+}
+
 /// The enabled name of an `.asi` or `.asi.disabled` file, and whether it's
 /// enabled.
 fn plugin_file(name: &str) -> Option<(&str, bool)> {
@@ -521,7 +530,8 @@ fn sha256_hex(path: &Path) -> Result<String> {
 /// in which case its files are moved to `mods-backup/`, except settings
 /// changed since they were installed, which stay, and the new one is
 /// disabled if the old one was. A file that's already there and isn't the
-/// old mod's is never overwritten.
+/// old mod's is never overwritten: a settings file named after one of the
+/// `.asi` files stays and becomes the mod's, and any other is refused.
 pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResult, InstallError> {
     let layout = layout(game, staging)?;
     let plugins: Vec<&str> = layout
@@ -591,6 +601,13 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             }
             Some((_, true)) => {}
             None if by_hand => old_files.push(rel.clone()),
+            // The mod wrote it itself when it ran, or it's left from a copy
+            // installed by hand. It's kept below.
+            None if dest.is_file() && is_settings_of(rel, &stems) => {
+                if !old.is_empty() {
+                    old_files.push(rel.clone());
+                }
+            }
             None => {
                 return Err(InstallError::Invalid(anyhow!(
                     "{rel} is already in the game's folder and isn't part of an ASI mod, so it's left alone and nothing was installed"
@@ -607,9 +624,6 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             }
         }
     }
-    let is_kept = |rel: &str| kept.iter().any(|k| k.eq_ignore_ascii_case(rel));
-    let all_off = !old.is_empty() && old.iter().all(|m| !m.enabled());
-
     let mut record = Record::default();
     for (src, rel) in &layout.files {
         record.files.push(RecordedFile {
@@ -617,6 +631,27 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             sha256: sha256_hex(src)?,
         });
     }
+    // Changed settings that the zip doesn't have stay too. They keep their
+    // old hash, so that the next update still sees that they were changed.
+    for f in old
+        .iter()
+        .flat_map(|m| m.record.iter().flat_map(|r| &r.files))
+    {
+        let path = path_in(&game.root, &f.path);
+        if is_settings(&f.path)
+            && !record
+                .files
+                .iter()
+                .any(|n| n.path.eq_ignore_ascii_case(&f.path))
+            && path.is_file()
+            && sha256_hex(&path)? != f.sha256
+        {
+            kept.push(f.path.clone());
+            record.files.push(f.clone());
+        }
+    }
+    let is_kept = |rel: &str| kept.iter().any(|k| k.eq_ignore_ascii_case(rel));
+    let all_off = !old.is_empty() && old.iter().all(|m| !m.enabled());
 
     let mut undo = Undo::default();
     let step = (|| -> Result<()> {
@@ -1024,6 +1059,73 @@ mod tests {
         // It has a record now.
         delete(&game, "examplemod").unwrap();
         assert!(!exists(&game, "Scripts/ExampleMod.ini"));
+    }
+
+    #[test]
+    fn keeps_changed_settings_the_update_doesnt_have() {
+        let (_tmp, game) = game();
+        let v1 = &[
+            ("Scripts/ExampleMod.asi", "MZ v1"),
+            ("Scripts/ExampleMod.ini", "speed=1"),
+            ("Scripts/ExampleMod.json", "{}"),
+        ];
+        upload(&game, v1, false).unwrap();
+        fs::write(game.root.join("Scripts/ExampleMod.ini"), "speed=9").unwrap();
+
+        let r = upload(&game, &[("Scripts/ExampleMod.asi", "MZ v2")], true).unwrap();
+        assert_eq!(r.kept_settings, ["Scripts/ExampleMod.ini"]);
+        assert_eq!(read(&game, "Scripts/ExampleMod.ini"), "speed=9");
+        // Unchanged settings that the update doesn't have are gone.
+        assert!(!exists(&game, "Scripts/ExampleMod.json"));
+
+        // The next update still sees that they were changed.
+        let v3 = &[
+            ("Scripts/ExampleMod.asi", "MZ v3"),
+            ("Scripts/ExampleMod.ini", "speed=1"),
+        ];
+        let r = upload(&game, v3, true).unwrap();
+        assert_eq!(r.kept_settings, ["Scripts/ExampleMod.ini"]);
+        assert_eq!(read(&game, "Scripts/ExampleMod.ini"), "speed=9");
+
+        // They're still the mod's.
+        upload(&game, &[("Scripts/ExampleMod.asi", "MZ v4")], true).unwrap();
+        delete(&game, "examplemod").unwrap();
+        assert!(!exists(&game, "Scripts/ExampleMod.ini"));
+    }
+
+    #[test]
+    fn keeps_settings_the_mod_wrote_itself() {
+        let (_tmp, game) = game();
+        upload(&game, &[("Scripts/ExampleMod.asi", "MZ v1")], false).unwrap();
+        fs::write(game.root.join("Scripts/ExampleMod.ini"), "speed=9").unwrap();
+        let v2 = &[
+            ("Scripts/ExampleMod.asi", "MZ v2"),
+            ("Scripts/ExampleMod.ini", "speed=1"),
+        ];
+        let r = upload(&game, v2, true).unwrap();
+        assert_eq!(r.kept_settings, ["Scripts/ExampleMod.ini"]);
+        assert_eq!(read(&game, "Scripts/ExampleMod.asi"), "MZ v2");
+        assert_eq!(read(&game, "Scripts/ExampleMod.ini"), "speed=9");
+        // They're the mod's now.
+        delete(&game, "examplemod").unwrap();
+        assert!(!exists(&game, "Scripts/ExampleMod.ini"));
+    }
+
+    #[test]
+    fn keeps_settings_left_from_a_mod_installed_by_hand() {
+        let (_tmp, game) = game();
+        fs::create_dir_all(game.root.join("Scripts")).unwrap();
+        fs::write(game.root.join("Scripts/ExampleMod.asi"), "MZ by hand").unwrap();
+        fs::write(game.root.join("Scripts/ExampleMod.ini"), "speed=9").unwrap();
+        delete(&game, "examplemod").unwrap();
+        assert!(exists(&game, "Scripts/ExampleMod.ini"));
+
+        let r = upload(&game, MOD, false).unwrap();
+        assert!(r.replaced.is_empty());
+        assert_eq!(r.kept_settings, ["Scripts/ExampleMod.ini"]);
+        assert_eq!(read(&game, "Scripts/ExampleMod.ini"), "speed=9");
+        // Nothing was replaced, so there's no old copy.
+        assert!(!game.backup_dir().exists());
     }
 
     #[test]

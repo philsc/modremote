@@ -215,9 +215,9 @@ pub struct InstallResult {
     /// ASI loader an ASI mod came with, by their paths in the zip.
     #[serde(default)]
     pub left_out: Vec<String>,
-    /// The settings files of an ASI mod that were changed on the PC and so
-    /// kept, rather than replaced with the zip's, by their paths in the
-    /// game's folder.
+    /// The settings files of an ASI mod that were kept, because they were
+    /// changed or written on the PC, rather than replaced with the zip's or
+    /// removed, by their paths in the game's folder.
     #[serde(default)]
     pub kept_settings: Vec<String>,
 }
