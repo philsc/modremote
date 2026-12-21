@@ -567,7 +567,10 @@ fn is_dll_or_program(name: &str) -> bool {
 /// alternatives to it, and the loader would load them too. The rest is left
 /// out, and so is every `.asi.disabled` file, which would be listed as a mod
 /// of its own. A zip with an `.asi` file next to such a folder is refused:
-/// it's made for the game's own folder, where uploads don't put files.
+/// it's made for the game's own folder, where uploads don't put files. So is
+/// one whose `scripts` and `plugins` folders with `.asi` files are in
+/// different folders: those may be variants of the mod, and the loader would
+/// load all of them.
 fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
     let all = walk(staging)?;
     // Uses a folder that is already there, in whatever case it has.
@@ -603,6 +606,19 @@ fn layout(game: &Game, staging: &Path) -> Result<Layout, InstallError> {
                 beside[*i]
             )));
         }
+    }
+    let mut parents = in_roots
+        .iter()
+        .filter(|(parts, _)| is_plugin(&parts.join("/")))
+        .map(|(parts, i)| (parts[..*i].join("/"), &parts[*i]));
+    if let Some((first, first_root)) = parents.next()
+        && let Some((other, other_root)) = parents.find(|(p, _)| !p.eq_ignore_ascii_case(&first))
+    {
+        return Err(InstallError::Invalid(anyhow!(
+            "the zip has .asi files in both {} and {}, which may be different versions of the mod, so nothing was installed; upload a zip with just the one you want",
+            join(&first, first_root),
+            join(&other, other_root)
+        )));
     }
     let stems: HashSet<String> = all
         .iter()
@@ -742,6 +758,27 @@ fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Car
     Ok(carried)
 }
 
+/// Whether `rel` is in a subfolder of `scripts` or `plugins` that only the
+/// mod being installed uses. The mod uses it if it's named after one of its
+/// `.asi` files, whose names without the extension, in lower case, are
+/// `stems`, or if one of `files` is in it: the new `.asi` files and the old
+/// copy's files. No mod in `others` may use it in either way.
+fn is_in_own_folder(rel: &str, stems: &HashSet<String>, files: &[&str], others: &[AsiMod]) -> bool {
+    let mut parts = rel.splitn(3, '/');
+    let (Some(top), Some(sub), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let folder = format!("{top}/{sub}/").to_ascii_lowercase();
+    let sub = sub.to_lowercase();
+    let is_inside = |f: &str| f.to_ascii_lowercase().starts_with(&folder);
+    let others_use_it = others.iter().any(|m| {
+        m.files()
+            .iter()
+            .any(|f| is_inside(f) || (is_plugin(f) && stem(f).to_lowercase() == sub))
+    });
+    !others_use_it && (stems.contains(&sub) || files.iter().any(|f| is_inside(f)))
+}
+
 /// Installs the ASI mod in the zip extracted into `staging`. An ASI mod
 /// with any of the same `.asi` files' names is refused unless `replace`,
 /// in which case its files are moved to `mods-backup/`, except settings
@@ -750,7 +787,8 @@ fn carried_settings(game: &Game, old: &[AsiMod], new: &[&str]) -> Result<Vec<Car
 /// disabled if the old one was. A file that's already there and isn't the
 /// old mod's is never overwritten: a settings file named after one of the
 /// `.asi` files stays and becomes the mod's, also if the zip doesn't have
-/// it, and any other is refused. If the old copy was installed by hand, it
+/// it. So does one the zip has in a subfolder that only this mod uses, see
+/// [`is_in_own_folder`]. Any other is refused. If the old copy was installed by hand, it
 /// isn't known which files are its, so any where the new one's go are taken
 /// to be, unless they're named after another mod's `.asi` file.
 pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResult, InstallError> {
@@ -803,6 +841,12 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         .map(|f| (f.path.to_ascii_lowercase(), f.sha256.as_str()))
         .collect();
     let mut old_files: Vec<String> = old.iter().flat_map(|m| m.files()).collect();
+    let own_files = old_files.clone();
+    let own_files: Vec<&str> = own_files
+        .iter()
+        .map(String::as_str)
+        .chain(plugins.iter().copied())
+        .collect();
     let new_files: Vec<&str> = layout.files.iter().map(|(_, rel)| rel.as_str()).collect();
     let mut carried = carried_settings(game, &old, &new_files)?;
     // Not another mod's.
@@ -859,7 +903,11 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             }
             // The mod wrote it itself when it ran, or it's left from a copy
             // installed by hand. It's kept below.
-            None if dest.is_file() && is_settings_of(rel, &stems) => {
+            None if dest.is_file()
+                && is_settings(rel)
+                && (is_named_after(rel, &stems)
+                    || is_in_own_folder(rel, &stems, &own_files, &others)) =>
+            {
                 if !old.is_empty() {
                     old_files.push(rel.to_owned());
                 }
@@ -1951,10 +1999,119 @@ mod tests {
         let (_tmp, game) = game();
         let e = invalid(upload(
             &game,
-            &[("a/Scripts/X.asi", "MZ"), ("b/scripts/x.asi", "MZ")],
+            &[("a/Scripts/X.asi", "MZ"), ("a/scripts/x.asi", "MZ")],
             false,
         ));
         assert!(e.contains("more than one file"), "{e}");
+    }
+
+    #[test]
+    fn refuses_variants_in_separate_folders() {
+        let (_tmp, game) = game();
+        for (a, b) in [
+            ("Fast/Scripts/ModFast.asi", "Slow/Scripts/ModSlow.asi"),
+            ("Scripts/Mod.asi", "Optional/Scripts/ModAlt.asi"),
+            ("a/Scripts/Mod.asi", "b/plugins/Mod.asi"),
+        ] {
+            let e = invalid(upload(&game, &[(a, "MZ"), (b, "MZ")], false));
+            assert!(e.contains("different versions of the mod"), "{e}");
+            assert!(e.contains(folder_of(a)) && e.contains(folder_of(b)), "{e}");
+            assert!(list(&game).unwrap().is_empty());
+            assert!(!exists(&game, "Scripts"));
+        }
+        // Next to each other they're one mod's.
+        let files = &[("m/Scripts/A.asi", "MZ"), ("m/plugins/B.asi", "MZ")];
+        upload(&game, files, false).unwrap();
+        assert!(exists(&game, "Scripts/A.asi"));
+        assert!(exists(&game, "plugins/B.asi"));
+    }
+
+    #[test]
+    fn keeps_settings_the_mod_wrote_in_its_own_folder() {
+        for (v1, asi, ini) in [
+            // With the .asi file.
+            (
+                &[("Scripts/Mod/Mod.asi", "MZ")][..],
+                "Scripts/Mod/Mod.asi",
+                "Scripts/Mod/config.ini",
+            ),
+            // Named after it.
+            (
+                &[("Scripts/Mod.asi", "MZ")],
+                "Scripts/Mod.asi",
+                "Scripts/Mod/sub/config.ini",
+            ),
+            // With another file of the old copy.
+            (
+                &[("Scripts/Mod.asi", "MZ"), ("Scripts/Data/a.bin", "x")],
+                "Scripts/Mod.asi",
+                "Scripts/Data/config.ini",
+            ),
+        ] {
+            let (_tmp, game) = game();
+            upload(&game, v1, false).unwrap();
+            let path = path_in(&game.root, ini);
+            create_parent(&path).unwrap();
+            fs::write(&path, "speed=9").unwrap();
+            let v2 = &[(asi, "MZ v2"), (ini, "speed=1")];
+            let r = upload(&game, v2, true).unwrap();
+            assert_eq!(r.kept_settings, [ini]);
+            assert_eq!(read(&game, asi), "MZ v2");
+            assert_eq!(read(&game, ini), "speed=9");
+            let backups = mods::subdirs(&game.backup_dir()).unwrap();
+            let old = game.backup_dir().join(&backups[0]);
+            assert_eq!(fs::read_to_string(path_in(&old, ini)).unwrap(), "speed=9");
+            // It's the mod's now.
+            delete(&game, "mod").unwrap();
+            assert!(!exists(&game, ini));
+        }
+    }
+
+    #[test]
+    fn keeps_settings_a_deleted_mod_left_in_its_own_folder() {
+        for asi in ["Scripts/Mod/Mod.asi", "Scripts/Mod.asi"] {
+            let (_tmp, game) = game();
+            let ini = "Scripts/Mod/config.ini";
+            upload(&game, &[(asi, "MZ")], false).unwrap();
+            fs::create_dir_all(game.root.join("Scripts/Mod")).unwrap();
+            fs::write(path_in(&game.root, ini), "speed=9").unwrap();
+            delete(&game, "mod").unwrap();
+            assert!(exists(&game, ini));
+            let r = upload(&game, &[(asi, "MZ v2"), (ini, "speed=1")], false).unwrap();
+            assert_eq!(r.kept_settings, [ini]);
+            assert_eq!(read(&game, ini), "speed=9");
+        }
+    }
+
+    #[test]
+    fn settings_in_a_folder_another_mod_uses_are_refused() {
+        for other in ["Scripts/Mod/Other.asi", "Scripts/Shared.asi"] {
+            let (_tmp, game) = game();
+            let folder = if other == "Scripts/Shared.asi" {
+                "Scripts/Shared"
+            } else {
+                "Scripts/Mod"
+            };
+            let asi = format!("{folder}/Mod.asi");
+            let ini = format!("{folder}/config.ini");
+            upload(&game, &[(other, "MZ")], false).unwrap();
+            upload(&game, &[(&asi, "MZ")], false).unwrap();
+            fs::write(path_in(&game.root, &ini), "theirs").unwrap();
+            let e = invalid(upload(&game, &[(&asi, "MZ v2"), (&ini, "x")], true));
+            assert!(e.contains("config.ini is already"), "{e}");
+            assert_eq!(read(&game, &ini), "theirs");
+            assert_eq!(read(&game, &asi), "MZ");
+        }
+
+        // Nor is a file that isn't settings ever kept.
+        let (_tmp, game) = game();
+        let v1 = &[("Scripts/Mod/Mod.asi", "MZ")];
+        upload(&game, v1, false).unwrap();
+        fs::write(game.root.join("Scripts/Mod/data.bin"), "mine").unwrap();
+        let v2 = &[v1[0], ("Scripts/Mod/data.bin", "x")];
+        let e = invalid(upload(&game, v2, true));
+        assert!(e.contains("data.bin is already"), "{e}");
+        assert_eq!(read(&game, "Scripts/Mod/data.bin"), "mine");
     }
 
     #[test]

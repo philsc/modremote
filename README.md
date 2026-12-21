@@ -74,14 +74,20 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
 
   The page names what was left out, except for the metadata that macOS adds
   to zips. A zip with an `.asi` file next to a `Scripts` or `plugins` folder,
-  made to be extracted into the game's folder, is refused.
+  made to be extracted into the game's folder, is refused. So is one with
+  `.asi` files in the `Scripts` or `plugins` folders of different folders,
+  e.g. `Fast/Scripts` and `Slow/Scripts`: they may be variants of the mod,
+  and the ASI loader would load all of them.
 
 - **Never overwrites** a file that isn't the mod's own: the upload is
   refused instead, also if the file is another mod's and is missing. A
   settings file named after the mod's `.asi` file, e.g. one the mod wrote
   when it ran, doesn't stop the upload: it's kept, and is part of the mod
   from then on, also if the zip has no such file, so deleting the mod
-  deletes it. The other exception is replacing a mod you put there by hand:
+  deletes it. A settings file with any other name is kept the same way if
+  the zip has it too, and it's in a subfolder of `Scripts` or `plugins`
+  that only this mod uses: one with its files in it, or named after its
+  `.asi` file. The other exception is replacing a mod you put there by hand:
   Mod Remote can't know which files were its, so files the new version also
   has are replaced (settings files are kept) and are part of the mod from
   then on. The page names them. A file named after another mod's `.asi` file
