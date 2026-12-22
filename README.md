@@ -158,8 +158,11 @@ to be extracted into the game's folder, with the loader in them.
   also the Ultimate ASI Loader's name, so there you can have ASI mods or
   Greeneye mods, not both.
 - **What was installed** is recorded in `<game>/.modremote-greeneye/`. A file
-  that's part of another mod is never overwritten. Mods you put there by hand
-  are listed too, but which files are theirs isn't known: if an upload
+  that's part of another mod is never overwritten, unless it was damaged or
+  changed and the zip has the version that the other mod came with: then it's
+  repaired, the page names it, and the changed one goes to
+  `<game>/mods-backup/`. Changed settings files stay. Mods you put there by
+  hand are listed too, but which files are theirs isn't known: if an upload
   replaces a file that may be one of them, the page names it, and the old one
   goes to `<game>/mods-backup/`.
 - **Turning a mod off** sets `"enabled": false` in its `mod.json`, which the
@@ -169,8 +172,10 @@ to be extracted into the game's folder, with the loader in them.
   you changed, files the mod wrote itself, and whether it's off are kept.
 - **Deleting a mod** deletes its whole folder, with its settings, and its
   files in other mods' folders, but not other mods' files in its own. For
-  that, Mod Remote has to have installed the other mod. The page names the
-  files in the folder that it didn't put there before it deletes them.
+  that, Mod Remote has to have installed the other mod. Before it deletes
+  them, the page names the files in the folder that it didn't put there, and
+  the mod's files in other folders that were there before it or have changed
+  since, as they may be from a mod you installed by hand.
 - **A Greeneye mod in `<game>/mods/`**, where older versions of Mod Remote put
   it by mistake, doesn't load. The page says so, and uploading its zip again
   moves it to the right place.

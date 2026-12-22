@@ -357,13 +357,13 @@ pub async fn delete_greeneye(id: String, name: String) -> Result<Option<String>,
     Ok(Some(format!("Deleted {name}.")))
 }
 
-/// What the page asks before it deletes a Greeneye mod whose folder has the
-/// files `extra`, which no upload put there.
+/// What the page asks before it deletes a Greeneye mod, along with the files
+/// `extra`, which no upload is known to have put there.
 fn delete_greeneye_question(name: &str, extra: &[String]) -> String {
     let mut question = format!("Delete {name}? Its files are removed for good, with its settings.");
     if !extra.is_empty() {
         question.push_str(&format!(
-            " Its folder also has files that weren't in an uploaded zip, which are deleted too: {}. If any of them are another mod's, copied there by hand, move them away first.",
+            " This also deletes files that didn't come from an uploaded zip or have changed since: {}. If any of them are another mod's, copied there by hand, move them away first.",
             first_few(extra)
         ));
     }
@@ -601,7 +601,7 @@ mod tests {
         );
         let q = delete_greeneye_question("Example", &["greeneye/example/world.pak".into()]);
         assert!(
-            q.contains("deleted too: greeneye/example/world.pak."),
+            q.contains("changed since: greeneye/example/world.pak."),
             "{q}"
         );
     }

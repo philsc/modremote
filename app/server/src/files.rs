@@ -22,13 +22,18 @@ pub struct Record {
     pub files: Vec<RecordedFile>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RecordedFile {
     /// The path in the game's folder, with `/` between the parts. An
     /// `.asi` file's is its enabled name.
     pub path: String,
     /// The SHA-256 of the file in the zip, in hex.
     pub sha256: String,
+    /// Whether the file was there before the upload and stayed, and no
+    /// upload is known to have put it there. So it may be from another mod
+    /// that was installed by hand. Only Greeneye mods' records say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_there: bool,
 }
 
 /// The folder in the game's folder with the records of what uploads of one

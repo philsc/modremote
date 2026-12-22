@@ -891,6 +891,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
         record.files.push(RecordedFile {
             path: rel.clone(),
             sha256: sha256_hex(src)?,
+            ..RecordedFile::default()
         });
     }
     // Changed settings that the zip doesn't have stay too. They keep their
@@ -947,6 +948,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             record.files.push(RecordedFile {
                 path: rel,
                 sha256: String::new(),
+                ..RecordedFile::default()
             });
         }
     }
@@ -955,6 +957,7 @@ pub fn install(game: &Game, staging: &Path, replace: bool) -> Result<InstallResu
             record.files.push(RecordedFile {
                 path: c.to.clone(),
                 sha256: c.sha256.clone(),
+                ..RecordedFile::default()
             });
         }
     }

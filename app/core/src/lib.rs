@@ -262,9 +262,9 @@ pub struct InstallResult {
     #[serde(default)]
     pub kept_settings: Vec<String>,
     /// The other files that were replaced along with an ASI or Greeneye mod
-    /// installed by hand, and those in a Greeneye mod's folder that no upload
-    /// put there, by their paths in the game's folder. It isn't known whether
-    /// they were that mod's.
+    /// installed by hand, a Greeneye mod's files that no upload put there,
+    /// and changed ones that it shares with another mod, by their paths in
+    /// the game's folder. It isn't known whether they were that mod's.
     #[serde(default)]
     pub replaced_files: Vec<String>,
     /// The `.asi` files of a replaced ASI mod that the zip has none of the
@@ -277,10 +277,11 @@ pub struct InstallResult {
 /// What deleting a Greeneye mod deletes besides what an upload installed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtraFiles {
-    /// The files in the mod's own folder that no upload is known to have put
-    /// there, by their paths in the game's folder, biggest first: settings
-    /// and logs the mod wrote, but maybe also another mod's files that were
-    /// copied there by hand.
+    /// The files that no upload is known to have put there, by their paths in
+    /// the game's folder, biggest first: settings and logs the mod wrote in
+    /// its own folder, but maybe also another mod's files that were copied
+    /// there by hand. In other folders, those that were there before the mod
+    /// or have changed since.
     pub files: Vec<String>,
 }
 
