@@ -147,7 +147,8 @@ to be extracted into the game's folder, with the loader in them.
   whether or not that mod is installed. A zip of just the mod's own folder
   works too. The rest is left out, e.g. READMEs and the `kiln` folder, which
   is for another mod loader, and the page names it. Versions for dedicated
-  servers are refused.
+  servers are refused. Folders and files that are already there are used in
+  whatever case their names have, on Linux too.
 - **The Greeneye Loader** is installed from the zip if it's missing, or if the
   zip's is newer. It's a `dbgcore.dll` next to `enshrouded.exe`, and works
   alongside the other loaders' DLLs. The save games are backed up first, and

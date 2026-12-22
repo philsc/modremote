@@ -2,6 +2,7 @@
 //! records of what uploads installed, and putting things back when an
 //! install fails.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -100,6 +101,68 @@ pub fn path_in(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
     p.extend(rel.split('/').filter(|part| !part.is_empty()));
     p
+}
+
+/// Finds what is already in a folder, in whatever case it has, as Windows
+/// and Wine do. Each folder is read once.
+pub struct Existing {
+    root: PathBuf,
+    /// For each folder, the names in it by their lower case. On Linux, names
+    /// can differ only in case.
+    names: HashMap<String, HashMap<String, Vec<String>>>,
+}
+
+impl Existing {
+    pub fn new(root: &Path) -> Existing {
+        Existing {
+            root: root.to_path_buf(),
+            names: HashMap::new(),
+        }
+    }
+
+    /// `rel`, a path with `/` between its parts, with each part in the case
+    /// it has in the folder. Parts that aren't there stay as they are, and
+    /// later paths use them too.
+    pub fn resolve(&mut self, rel: &str) -> Result<String> {
+        let mut found = String::new();
+        for part in rel.split('/').filter(|part| !part.is_empty()) {
+            if !self.names.contains_key(&found) {
+                let names = self.read(&found)?;
+                self.names.insert(found.clone(), names);
+            }
+            let names = self
+                .names
+                .entry(found.clone())
+                .or_default()
+                .entry(part.to_ascii_lowercase())
+                .or_default();
+            if names.is_empty() {
+                names.push(part.to_owned());
+            }
+            let name = names.iter().find(|n| *n == part).unwrap_or(&names[0]);
+            found = join(&found, name);
+        }
+        Ok(found)
+    }
+
+    fn read(&self, folder: &str) -> Result<HashMap<String, Vec<String>>> {
+        let dir = path_in(&self.root, folder);
+        let mut names: HashMap<String, Vec<String>> = HashMap::new();
+        if !dir.is_dir() {
+            return Ok(names);
+        }
+        let context = || format!("reading {}", dir.display());
+        for entry in fs::read_dir(&dir).with_context(context)? {
+            if let Ok(name) = entry.with_context(context)?.file_name().into_string() {
+                names
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(name);
+            }
+        }
+        names.values_mut().for_each(|n| n.sort());
+        Ok(names)
+    }
 }
 
 pub fn file_name(rel: &str) -> &str {

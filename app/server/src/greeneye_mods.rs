@@ -18,8 +18,8 @@ use modremote_core::{ExtraFiles, GreeneyeLoader, InstallResult, ModInfo, ModKind
 use serde::Deserialize;
 
 use crate::files::{
-    Record, RecordedFile, Records, Undo, backup_dir, create_parent, folder_of, is_settings, join,
-    path_in, sha256_hex, walk,
+    Existing, Record, RecordedFile, Records, Undo, backup_dir, create_parent, folder_of,
+    is_settings, join, path_in, sha256_hex, walk,
 };
 use crate::greeneye;
 use crate::install::{Host, InstallError};
@@ -87,7 +87,26 @@ impl Manifest {
 /// `mod.json` too, but no DLL.
 pub fn is_greeneye(dir: &Path) -> bool {
     Manifest::read(dir)
-        .is_ok_and(|m| m.dll.is_some() || (m.id.is_some() && dir.join(m.dll("")).is_file()))
+        .is_ok_and(|m| m.dll.is_some() || (m.id.is_some() && has_file(dir, &m.dll(""))))
+}
+
+/// Whether `dir` has the file `rel`, in whatever case, as Wine looks for it.
+fn has_file(dir: &Path, rel: &str) -> bool {
+    path_in(dir, rel).is_file()
+        || Existing::new(dir)
+            .resolve(rel)
+            .is_ok_and(|rel| path_in(dir, &rel).is_file())
+}
+
+/// The name of [`FOLDER`] in the game's folder, in the case it has there.
+fn greeneye_folder(game: &Game) -> Result<String> {
+    if game.root.join(FOLDER).is_dir() {
+        return Ok(FOLDER.to_owned());
+    }
+    Ok(mods::subdirs(&game.root)?
+        .into_iter()
+        .find(|n| n.eq_ignore_ascii_case(FOLDER))
+        .unwrap_or_else(|| FOLDER.to_owned()))
 }
 
 /// Where the value of `"enabled"` is in a `mod.json`, and what it is, if
@@ -149,6 +168,8 @@ pub struct GreeneyeMod {
     pub id: String,
     /// Its folder's name.
     folder: String,
+    /// Its folder's path in the game's folder.
+    dir: String,
     /// Its `mod.json`, or why that can't be read.
     manifest: Result<Manifest>,
     enabled: bool,
@@ -164,7 +185,7 @@ impl GreeneyeMod {
     }
 
     fn path(&self, game: &Game) -> PathBuf {
-        game.root.join(FOLDER).join(&self.folder)
+        path_in(&game.root, &self.dir)
     }
 
     fn recorded(&self) -> impl Iterator<Item = &RecordedFile> {
@@ -184,7 +205,7 @@ impl GreeneyeMod {
             return Some("it's for dedicated servers, so the game doesn't load it".to_owned());
         }
         let dll = m.dll(&self.folder);
-        if !self.path(game).join(&dll).is_file() {
+        if !has_file(&self.path(game), &dll) {
             return Some(format!("{dll} is missing; upload the mod again"));
         }
         // Its own folder can have thousands of files, which would be a lot
@@ -227,11 +248,13 @@ fn is_in_folder(rel: &str, id: &str) -> bool {
 /// installed that have lost theirs, sorted by id. A folder without either
 /// isn't a mod: it may have only another mod's files.
 pub fn list(game: &Game) -> Result<Vec<GreeneyeMod>> {
-    let root = game.root.join(FOLDER);
+    let top = greeneye_folder(game)?;
+    let root = game.root.join(&top);
+    let folders = mods::subdirs(&root)?;
     let mut records: HashMap<String, Record> = RECORDS.list(game)?.into_iter().collect();
     let mut found = Vec::new();
-    for folder in mods::subdirs(&root)? {
-        let dir = root.join(&folder);
+    for folder in &folders {
+        let dir = root.join(folder);
         if !dir.join(MANIFEST).is_file() {
             continue;
         }
@@ -241,12 +264,19 @@ pub fn list(game: &Game) -> Result<Vec<GreeneyeMod>> {
             manifest: Manifest::read(&dir),
             record: records.remove(&id),
             id,
-            folder,
+            dir: join(&top, folder),
+            folder: folder.clone(),
         });
     }
     for (id, record) in records {
+        let folder = folders
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(&id))
+            .unwrap_or(&id)
+            .clone();
         found.push(GreeneyeMod {
-            folder: id.clone(),
+            dir: join(&top, &folder),
+            folder,
             id,
             manifest: Err(anyhow!("there is no mod.json")),
             enabled: false,
@@ -299,10 +329,9 @@ fn own_files(game: &Game, m: &GreeneyeMod) -> Result<Vec<String>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let folder = join(FOLDER, &m.folder);
     Ok(walk(&dir)?
         .iter()
-        .map(|parts| join(&folder, &parts.join("/")))
+        .map(|parts| join(&m.dir, &parts.join("/")))
         .collect())
 }
 
@@ -360,7 +389,7 @@ pub fn delete(game: &Game, id: &str) -> Result<()> {
             .iter()
             .any(|rel| others.contains_key(&rel.to_ascii_lowercase()))
         {
-            let manifest = join(&join(FOLDER, &m.folder), MANIFEST);
+            let manifest = join(&m.dir, MANIFEST);
             files.sort_by_key(|rel| *rel != manifest);
         } else {
             if dir.is_dir() {
@@ -625,12 +654,15 @@ struct Plan {
 /// same stay in place, which for HD Map's 400 MB of pictures matters, and
 /// so do settings that were changed. Files that other mods' records list
 /// (`others`, see [`files_of_others`]) or that may be another mod's are
-/// never changed.
+/// never changed. Files that another mod in the zip has now
+/// (`in_zip` has the paths of all its files, in lower case) are left to that
+/// mod's plan.
 fn plan(
     game: &Game,
     new: &ZipMod,
     old: Option<&GreeneyeMod>,
     others: &HashMap<String, (String, String)>,
+    in_zip: &HashSet<String>,
     enable: Option<bool>,
 ) -> Result<Plan, InstallError> {
     let mut plan = Plan::default();
@@ -706,8 +738,7 @@ fn plan(
     for f in old.iter().flat_map(|m| m.recorded()) {
         let key = f.path.to_ascii_lowercase();
         let path = path_in(&game.root, &f.path);
-        let is_new = |r: &RecordedFile| r.path.eq_ignore_ascii_case(&f.path);
-        if plan.record.files.iter().any(is_new) || others.contains_key(&key) || !path.is_file() {
+        if in_zip.contains(&key) || others.contains_key(&key) || !path.is_file() {
             continue;
         }
         if is_settings(&f.path) && sha256_hex(&path)? != f.sha256 {
@@ -718,6 +749,32 @@ fn plan(
         }
     }
     Ok(plan)
+}
+
+/// Points the files of `new` at the folders and files that are already in
+/// the game's folder, in whatever case those are. Otherwise, on Linux, the
+/// mod would get a second copy next to the old one.
+fn use_existing(
+    existing: &mut Existing,
+    new: &mut ZipMod,
+    old: Option<&GreeneyeMod>,
+) -> Result<()> {
+    for (_, rel) in &mut new.files {
+        let own = old.filter(|_| is_in_folder(rel, &new.id));
+        if let Some(m) = own
+            && let Some(inner) = rel.splitn(3, '/').nth(2)
+        {
+            *rel = join(&m.dir, inner);
+        }
+        let folder = folder_of(rel);
+        // The loader's own name for it, which `list` looks for.
+        *rel = if rel[folder.len()..].eq_ignore_ascii_case("/mod.json") {
+            join(&existing.resolve(folder)?, MANIFEST)
+        } else {
+            existing.resolve(rel)?
+        };
+    }
+    Ok(())
 }
 
 /// The copies of a mod in `mods/` and `mods-disabled/`, and whether each is
@@ -790,7 +847,7 @@ fn new_loader(
 /// Another tool's DLL in its place is left alone, and refuses the upload.
 pub fn install(
     game: &Game,
-    zip: Zip,
+    mut zip: Zip,
     replace: bool,
     host: &Host,
 ) -> Result<InstallResult, InstallError> {
@@ -809,9 +866,9 @@ pub fn install(
         };
         if let Some(o) = installed.iter().find(same_id) {
             return Err(invalid(format!(
-                "{} is already installed in another folder, {FOLDER}/{}, so nothing was installed; delete that one first",
+                "{} is already installed in another folder, {}, so nothing was installed; delete that one first",
                 m.name(),
-                o.folder
+                o.dir
             )));
         }
         let old = installed.iter().find(|o| o.id == m.id);
@@ -834,11 +891,21 @@ pub fn install(
             removes: Vec::new(),
         });
     }
+    let mut existing = Existing::new(&game.root);
+    for (m, (old, _)) in zip.mods.iter_mut().zip(&olds) {
+        use_existing(&mut existing, m, *old)?;
+    }
+    let in_zip: HashSet<String> = zip
+        .mods
+        .iter()
+        .flat_map(|m| &m.files)
+        .map(|(_, rel)| rel.to_ascii_lowercase())
+        .collect();
     let ids: Vec<&str> = zip.mods.iter().map(|m| m.id.as_str()).collect();
     let others = files_of_others(game, &ids)?;
     let mut plans = Vec::new();
     for (m, (old, enable)) in zip.mods.iter().zip(&olds) {
-        plans.push(plan(game, m, *old, &others, *enable)?);
+        plans.push(plan(game, m, *old, &others, &in_zip, *enable)?);
     }
     let loader = new_loader(game, zip.loader, host.windows)?;
 
@@ -1528,6 +1595,92 @@ mod tests {
         // Without a new loader, there's no need to.
         let r = upload_on(&game, &photos("2"), true, &failing).unwrap();
         assert_eq!(r.saves_backup, None);
+    }
+
+    #[test]
+    fn a_file_can_move_to_another_mod_in_the_zip() {
+        for pictures in ["pictures", "new pictures"] {
+            let (_tmp, game) = game();
+            upload(&game, &photos("1"), false).unwrap();
+            upload(&game, &markers(), false).unwrap();
+            let mut both = photos("2");
+            both[5].1 = pictures.into();
+            both.extend(markers());
+            upload(&game, &both, true).unwrap();
+            assert_eq!(read(&game, "greeneye/markers/world.pak"), pictures);
+            assert_eq!(
+                summary(&game),
+                [
+                    ("markers".to_owned(), true, None),
+                    ("photos".to_owned(), true, None)
+                ]
+            );
+            // It's the other mod's now.
+            delete(&game, "photos").unwrap();
+            assert!(exists(&game, "greeneye/markers/world.pak"));
+        }
+    }
+
+    #[test]
+    fn updates_folders_in_whatever_case_they_have() {
+        for top in ["greeneye", "Greeneye"] {
+            let (_tmp, game) = game();
+            let at = |rel: &str| format!("{top}/{rel}");
+            write(&game.root, &at("Photos/mod.json"), manifest("photos", "1"));
+            write(&game.root, &at("Photos/Photos.dll"), "MZ 1");
+            write(&game.root, &at("Photos/Keys.ini"), "mine");
+            write(&game.root, &at("Markers/World.pak"), "old pictures");
+            assert_eq!(summary(&game), [("photos".to_owned(), true, None)]);
+
+            let mut v2 = photos("2");
+            v2.push(("greeneye/photos/keys.ini".into(), b"default".to_vec()));
+            v2.push(("greeneye/photos/Data/a.bin".into(), b"a".to_vec()));
+            v2.push(("greeneye/photos/data/b.bin".into(), b"b".to_vec()));
+            let r = upload(&game, &v2, true).unwrap();
+            assert_eq!(r.replaced, ["The photos"]);
+            assert_eq!(r.kept_settings, [at("Photos/Keys.ini")]);
+            assert_eq!(summary(&game), [("photos".to_owned(), true, None)]);
+            let files: Vec<String> = snapshot(&game)
+                .into_iter()
+                .map(|(rel, _)| rel)
+                .filter(|rel| rel.to_ascii_lowercase().starts_with("greeneye/"))
+                .collect();
+            assert_eq!(
+                files,
+                [
+                    "Markers/World.pak",
+                    "Photos/Data/a.bin",
+                    "Photos/Data/b.bin",
+                    "Photos/Keys.ini",
+                    "Photos/Photos.dll",
+                    "Photos/icon.png",
+                    "Photos/mod.json",
+                ]
+                .map(at)
+            );
+            assert_eq!(read(&game, &at("Photos/Photos.dll")), "MZ 2");
+            assert_eq!(read(&game, &at("Markers/World.pak")), "pictures");
+
+            set_enabled(&game, "photos", false).unwrap();
+            assert_eq!(summary(&game), [("photos".to_owned(), false, None)]);
+            delete(&game, "photos").unwrap();
+            assert!(summary(&game).is_empty());
+            assert!(!exists(&game, &at("Photos")) && !exists(&game, &at("Markers")));
+        }
+    }
+
+    #[test]
+    fn finds_the_dll_in_whatever_case() {
+        let (_tmp, game) = game();
+        let mut files = markers();
+        files[1].0 = "greeneye/markers/Markers.dll".into();
+        upload(&game, &files, false).unwrap();
+        assert_eq!(summary(&game), [("markers".to_owned(), true, None)]);
+
+        // Also if the manifest leaves the name to the loader.
+        files[0].1 = br#"{"id":"markers","version":"2"}"#.to_vec();
+        upload(&game, &files, true).unwrap();
+        assert_eq!(summary(&game), [("markers".to_owned(), true, None)]);
     }
 
     #[test]
