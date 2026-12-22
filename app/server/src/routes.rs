@@ -12,8 +12,9 @@ use axum::routing::{delete, get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use modremote_core::{
-    ApiError, BackupEntry, EmlInstallResult, InstallResult, MAX_PIN_LEN, MAX_UPLOAD_BYTES,
-    MIN_PIN_LEN, ModInfo, ModKind, PinRequest, SavesBackupResult, Session, Status, valid_pin,
+    ApiError, BackupEntry, EmlInstallResult, ExtraFiles, InstallResult, MAX_PIN_LEN,
+    MAX_UPLOAD_BYTES, MIN_PIN_LEN, ModInfo, ModKind, PinRequest, SavesBackupResult, Session,
+    Status, valid_pin,
 };
 use serde::Deserialize;
 
@@ -22,6 +23,7 @@ use crate::asi_mods;
 use crate::auth::{Auth, LoginError, SetupError};
 use crate::backups::{self, OpenError};
 use crate::eml;
+use crate::greeneye_mods;
 use crate::install::{self, InstallError};
 use crate::mods::Game;
 use crate::saves;
@@ -88,6 +90,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/asi-mods/{id}/enable", post(enable_asi))
         .route("/api/asi-mods/{id}/disable", post(disable_asi))
         .route("/api/asi-mods/{id}", delete(delete_asi))
+        .route("/api/greeneye-mods/{id}/enable", post(enable_greeneye))
+        .route("/api/greeneye-mods/{id}/disable", post(disable_greeneye))
+        .route("/api/greeneye-mods/{id}/extra-files", get(greeneye_extras))
+        .route("/api/greeneye-mods/{id}", delete(delete_greeneye))
         .route("/api/eml/install", post(install_eml))
         .route("/api/asi-loader/install", post(install_asi_loader))
         .route("/api/saves/backup", post(back_up_saves))
@@ -514,12 +520,12 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
     let check = state.game_running;
     // Telling which EML is there may mean hashing it. If that fails, the
     // rest of the status is still worth showing.
-    let (eml, asi_loader) = {
+    let (eml, asi_loader, greeneye_loader) = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
-            use modremote_core::{AsiLoader, Eml};
+            use modremote_core::{AsiLoader, Eml, GreeneyeLoader};
             let Some(game) = &state.game else {
-                return (Eml::Missing, AsiLoader::Missing);
+                return (Eml::Missing, AsiLoader::Missing, GreeneyeLoader::Missing);
             };
             let eml = state.eml.check(game, &state.eml_pin).unwrap_or_else(|e| {
                 crate::log::info(format!("couldn't tell which EML is installed: {e:#}"));
@@ -531,14 +537,24 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
                 ));
                 AsiLoader::Unknown
             });
-            (eml, asi_loader)
+            let greeneye_loader = state
+                .eml
+                .greeneye_loader(game, cfg!(windows))
+                .unwrap_or_else(|e| {
+                    crate::log::info(format!(
+                        "couldn't tell whether the Greeneye Loader is installed: {e:#}"
+                    ));
+                    GreeneyeLoader::Unknown
+                });
+            (eml, asi_loader, greeneye_loader)
         })
         .await
         .unwrap_or_else(|e| {
-            crate::log::info(format!("couldn't check for EML and the ASI loader: {e}"));
+            crate::log::info(format!("couldn't check for the mod loaders: {e}"));
             (
                 modremote_core::Eml::Unknown,
                 modremote_core::AsiLoader::Unknown,
+                modremote_core::GreeneyeLoader::Unknown,
             )
         })
     };
@@ -547,6 +563,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
         eml,
         eml_version: state.eml_pin.version.to_owned(),
         asi_loader,
+        greeneye_loader,
         asi_loader_version: state.asi_loader_pin.version.to_owned(),
         game_running: tokio::task::spawn_blocking(check).await.unwrap_or(false),
         windows: cfg!(windows),
@@ -563,6 +580,7 @@ async fn list_mods(
     let mods = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<ModInfo>> {
         let mut mods = game.list()?;
         mods.extend(asi_mods::list(&game)?.iter().map(asi_mods::AsiMod::info));
+        mods.extend(greeneye_mods::list(&game)?.iter().map(|m| m.info(&game)));
         // Enabled ones first, each group sorted by name, as `Game::list`.
         mods.sort_by_key(|m| (!m.enabled, m.name.to_lowercase(), m.folder.clone()));
         Ok(mods)
@@ -577,6 +595,7 @@ fn locate(game: &Game, kind: ModKind, folder: &str) -> ApiResult<()> {
     let found = match kind {
         ModKind::Eml => game.locate(folder).map(|_| ()),
         ModKind::Asi => asi_mods::find(game, folder).map(|_| ()),
+        ModKind::Greeneye => greeneye_mods::find(game, folder).map(|_| ()),
     };
     found.map_err(|e| AppError::new(StatusCode::NOT_FOUND, format!("{e:#}")))
 }
@@ -601,6 +620,7 @@ async fn set_enabled(
         match kind {
             ModKind::Eml => game.set_enabled(&folder, enable),
             ModKind::Asi => asi_mods::set_enabled(&game, &folder, enable),
+            ModKind::Greeneye => greeneye_mods::set_enabled(&game, &folder, enable),
         }
     })
     .await
@@ -648,6 +668,47 @@ async fn delete_asi(
     remove(state, headers, ModKind::Asi, id).await
 }
 
+async fn enable_greeneye(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    set_enabled(state, headers, ModKind::Greeneye, id, true).await
+}
+
+async fn disable_greeneye(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    set_enabled(state, headers, ModKind::Greeneye, id, false).await
+}
+
+async fn delete_greeneye(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    remove(state, headers, ModKind::Greeneye, id).await
+}
+
+/// What the page names before a Greeneye mod is deleted.
+async fn greeneye_extras(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ExtraFiles>> {
+    require_login(&state, &headers)?;
+    let game = require_game(&state)?.clone();
+    let files = tokio::task::spawn_blocking(move || -> ApiResult<ExtraFiles> {
+        locate(&game, ModKind::Greeneye, &id)?;
+        Ok(greeneye_mods::extra_files(&game, &id)?)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(files))
+}
+
 async fn delete_mod(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -674,6 +735,7 @@ async fn remove(
         match kind {
             ModKind::Eml => game.delete(&folder),
             ModKind::Asi => asi_mods::delete(&game, &folder),
+            ModKind::Greeneye => greeneye_mods::delete(&game, &folder),
         }
     })
     .await
@@ -738,7 +800,14 @@ async fn upload(
     let game = require_stopped(&state).await?.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _changes = changes;
-        install::install_zip(&game, zip, query.replace)
+        let host = install::Host {
+            windows: cfg!(windows),
+            running: &state.game_running,
+            back_up_saves: &|| {
+                saves::back_up(&state.saves, &state.save_backups_dir, &state.game_running)
+            },
+        };
+        install::install_zip(&game, zip, query.replace, &host)
     })
     .await
     .map_err(anyhow::Error::from)?;
@@ -752,6 +821,7 @@ async fn upload(
                 removes,
             },
         )),
+        Err(InstallError::Running { saves_backup }) => Err(started_meanwhile(saves_backup)),
         Err(InstallError::Invalid(e)) => Err(bad(format!("{e:#}"))),
         // Not the zip's fault, e.g. the game's folder can't be written.
         Err(InstallError::Other(e)) => Err(e.into()),
@@ -854,29 +924,35 @@ async fn install_dll(
         Err(eml::InstallError::Taken) => Err(AppError::new(
             StatusCode::CONFLICT,
             format!(
-                "the game's folder has a {} that isn't the Ultimate ASI Loader, e.g. EML's or Kiln's, so the loader can't be installed by that name. It's left alone",
+                "the game's folder has a {} that isn't the Ultimate ASI Loader, e.g. EML's, Kiln's or the Greeneye Loader, so the loader can't be installed by that name. It's left alone",
                 eml::DINPUT8
             ),
         )),
-        Err(eml::InstallError::Running { saves_backup }) => Err(AppError::new(
-            StatusCode::CONFLICT,
-            match saves_backup {
-                Some(b) if b.game_started => format!(
-                    "{MODS_RUNNING} It started while the save games were being backed up to {}, so the backup may hold a half-written save.",
-                    b.dir.display()
-                ),
-                Some(b) => format!(
-                    "{MODS_RUNNING} The save games were backed up to {} first.",
-                    b.dir.display()
-                ),
-                None => MODS_RUNNING.to_owned(),
-            },
-        )),
+        Err(eml::InstallError::Running { saves_backup }) => Err(started_meanwhile(saves_backup)),
         Err(eml::InstallError::Download(e)) => {
             Err(AppError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
         }
         Err(eml::InstallError::Other(e)) => Err(e.into()),
     }
+}
+
+/// Says that the game was started during an install, so nothing was
+/// installed, and where the save games were backed up, if they were.
+fn started_meanwhile(saves_backup: Option<saves::Backup>) -> AppError {
+    AppError::new(
+        StatusCode::CONFLICT,
+        match saves_backup {
+            Some(b) if b.game_started => format!(
+                "{MODS_RUNNING} It started while the save games were being backed up to {}, so the backup may hold a half-written save.",
+                b.dir.display()
+            ),
+            Some(b) => format!(
+                "{MODS_RUNNING} The save games were backed up to {} first.",
+                b.dir.display()
+            ),
+            None => MODS_RUNNING.to_owned(),
+        },
+    )
 }
 
 const SAVES_RUNNING: &str = "Enshrouded is running and may be writing its saves, so quit it first.";
@@ -2351,5 +2427,87 @@ mod tests {
             attachment("a \"b\"\r\n\u{e9}.txt"),
             "attachment; filename=\"a _b____.txt\"; filename*=UTF-8''a%20%22b%22%0D%0A%C3%A9.txt"
         );
+    }
+
+    #[tokio::test]
+    async fn greeneye_mods() {
+        let h = harness(|| false);
+        let cookie = h.log_in().await;
+        let zip = || {
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let files: [(&str, Vec<u8>); 4] = [
+                ("dbgcore.dll", crate::greeneye::tests::fake_loader("1.2.5")),
+                (
+                    "greeneye/photos/mod.json",
+                    br#"{"id":"photos","name":"Photos","dll":"photos.dll"}"#.to_vec(),
+                ),
+                ("greeneye/photos/photos.dll", b"MZ".to_vec()),
+                ("greeneye/markers/world.pak", b"pictures".to_vec()),
+            ];
+            for (name, body) in files {
+                w.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(&body).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+        let (status, _, body) = h
+            .send(PHONE, with(&cookie, upload_req("/api/upload", zip())))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let r: InstallResult = serde_json::from_str(&body).unwrap();
+        assert_eq!(r.greeneye_loader.as_deref(), Some("1.2.5"));
+        assert!(r.saves_backup.is_some());
+
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let (_, _, body) = h.send(PHONE, with(&cookie, get("/api/status"))).await;
+        let s: Status = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            s.greeneye_loader,
+            modremote_core::GreeneyeLoader::Installed {
+                version: "1.2.5".into(),
+                file: crate::greeneye::install_name(cfg!(windows)).into(),
+            }
+        );
+        // It isn't taken for EML.
+        assert_eq!(s.eml, modremote_core::Eml::Missing);
+
+        let (status, _, _) = h
+            .send(PHONE, with(&cookie, upload_req("/api/upload", zip())))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let post = |uri: &str| Request::post(uri).body(Body::empty()).unwrap();
+        for (action, enabled) in [("disable", false), ("enable", true)] {
+            let uri = format!("/api/greeneye-mods/photos/{action}");
+            let (status, _, body) = h.send(PHONE, with(&cookie, post(&uri))).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            let (_, _, body) = h.send(PHONE, with(&cookie, get("/api/mods"))).await;
+            let mods: Vec<ModInfo> = serde_json::from_str(&body).unwrap();
+            assert_eq!(mods.len(), 1);
+            assert_eq!(
+                (mods[0].kind, mods[0].enabled),
+                (ModKind::Greeneye, enabled)
+            );
+        }
+
+        std::fs::write(h.game.root.join("greeneye/photos/photos.ini"), "x").unwrap();
+        let extras = "/api/greeneye-mods/photos/extra-files";
+        let (status, _, _) = h.send(PHONE, get(extras)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (_, _, body) = h.send(PHONE, with(&cookie, get(extras))).await;
+        let extra: ExtraFiles = serde_json::from_str(&body).unwrap();
+        assert_eq!(extra.files, ["greeneye/photos/photos.ini"]);
+
+        let delete = || {
+            Request::delete("/api/greeneye-mods/photos")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, _, _) = h.send(PHONE, with(&cookie, delete())).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!h.game.root.join("greeneye/photos").exists());
+        let (status, _, _) = h.send(PHONE, with(&cookie, delete())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

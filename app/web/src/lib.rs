@@ -7,8 +7,8 @@ mod backups;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use modremote_core::{
-    AsiLoader, Eml, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, ModKind, PinRequest, Session, Status,
-    valid_pin,
+    AsiLoader, Eml, GreeneyeLoader, MAX_PIN_LEN, MIN_PIN_LEN, ModInfo, ModKind, PinRequest,
+    Session, Status, valid_pin,
 };
 use wasm_bindgen::prelude::*;
 
@@ -394,6 +394,14 @@ fn Manager() -> impl IntoView {
             .get()
             .is_some_and(|s| matches!(s.asi_loader, AsiLoader::Missing | AsiLoader::Taken))
     };
+    let no_greeneye_loader = move || {
+        status.get().is_some_and(|s| {
+            matches!(
+                s.greeneye_loader,
+                GreeneyeLoader::Missing | GreeneyeLoader::Taken { .. }
+            )
+        })
+    };
     let no_game = move || status.get().is_some_and(|s| s.game_dir.is_none());
     // Until the first status arrives, it isn't known whether the game runs.
     let locked = move || busy.get() || status.get().is_none() || running() || no_game();
@@ -500,7 +508,7 @@ fn Manager() -> impl IntoView {
                     <label for="zip" class="button primary" class:disabled=locked>
                         {move || if busy.get() { "Working…" } else { "Upload a mod zip" }}
                     </label>
-                    <p class="muted">"An EML or ASI mod's zip, e.g. as downloaded from Nexus Mods."</p>
+                    <p class="muted">"An EML, ASI or Greeneye mod's zip, e.g. as downloaded from Nexus Mods."</p>
                 </section>
             </Show>
 
@@ -520,6 +528,7 @@ fn Manager() -> impl IntoView {
                                         m=m
                                         locked=Signal::derive(locked)
                                         no_asi_loader=Signal::derive(no_asi_loader)
+                                        no_greeneye_loader=Signal::derive(no_greeneye_loader)
                                         change=change
                                     />
                                 })
@@ -539,12 +548,18 @@ fn ModCard(
     locked: Signal<bool>,
     /// Whether the Ultimate ASI Loader is missing, so an ASI mod won't load.
     no_asi_loader: Signal<bool>,
+    /// The same for the Greeneye Loader and Greeneye mods.
+    no_greeneye_loader: Signal<bool>,
     change: impl Fn(Action) + Copy + 'static,
 ) -> impl IntoView {
     let folder = m.folder.clone();
     let enabled = m.enabled;
-    let asi = m.kind == ModKind::Asi;
-    let base = if asi { "/api/asi-mods" } else { "/api/mods" };
+    let kind = m.kind;
+    let base = match kind {
+        ModKind::Eml => "/api/mods",
+        ModKind::Asi => "/api/asi-mods",
+        ModKind::Greeneye => "/api/greeneye-mods",
+    };
     let toggle = {
         let folder = folder.clone();
         move |_| {
@@ -559,10 +574,14 @@ fn ModCard(
     let name = m.name.clone();
     let switch_label = format!("Enable {name}");
     let remove = move |_| {
-        let what = if asi {
-            "Its files are"
-        } else {
-            "Its folder is"
+        let what = match kind {
+            // This one asks once it knows what else is in the mod's folder.
+            ModKind::Greeneye => {
+                change(Box::pin(api::delete_greeneye(folder.clone(), name.clone())));
+                return;
+            }
+            ModKind::Asi => "Its files are",
+            ModKind::Eml => "Its folder is",
         };
         if !api::confirm(&format!("Delete {name}? {what} removed for good.")) {
             return;
@@ -575,7 +594,11 @@ fn ModCard(
         }));
     };
     let byline = [
-        asi.then(|| "ASI mod".to_owned()),
+        match kind {
+            ModKind::Eml => None,
+            ModKind::Asi => Some("ASI mod".to_owned()),
+            ModKind::Greeneye => Some("Greeneye mod".to_owned()),
+        },
         m.version.as_ref().map(|v| format!("v{v}")),
         (!m.authors.is_empty()).then(|| format!("by {}", m.authors.join(", "))),
     ]
@@ -605,10 +628,16 @@ fn ModCard(
             {m.description.clone().map(|d| view! { <p>{d}</p> })}
             {m.problem.clone().map(|p| view! { <p class="warning">"⚠ " {p}</p> })}
             {move || {
-                (asi && no_asi_loader.get())
-                    .then(|| view! {
-                        <p class="warning">"⚠ The Ultimate ASI Loader isn't installed, so this mod won't load."</p>
-                    })
+                let missing = match kind {
+                    ModKind::Asi if no_asi_loader.get() => {
+                        "⚠ The Ultimate ASI Loader isn't installed, so this mod won't load."
+                    }
+                    ModKind::Greeneye if no_greeneye_loader.get() => {
+                        "⚠ The Greeneye Loader isn't installed, so this mod won't load. Upload the mod's zip again: it comes with the loader."
+                    }
+                    _ => return None,
+                };
+                Some(view! { <p class="warning">{missing}</p> })
             }}
             <div class="mod-foot">
                 <code class="muted">{m.folder.clone()}</code>
@@ -714,13 +743,48 @@ fn StatusBar(
         .into_any(),
         AsiLoader::Taken => view! {
             <li class="hint">
-                "The game's dinput8.dll belongs to another tool, such as EML or Kiln, so the Ultimate ASI Loader can't be installed, and ASI mods (.asi files) won't load."
+                "The game's dinput8.dll belongs to another tool, such as EML, Kiln or the Greeneye Loader, so the Ultimate ASI Loader can't be installed, and ASI mods (.asi files) won't load."
             </li>
         }
         .into_any(),
         AsiLoader::Unknown => view! {
             <li class="bad">
                 "Couldn't tell whether the Ultimate ASI Loader is installed: the game's dinput8.dll couldn't be read. The PC's server.log says why."
+            </li>
+        }
+        .into_any(),
+    });
+    let greeneye_loader = status.game_dir.is_some().then(|| match &status.greeneye_loader {
+        GreeneyeLoader::Installed { version, file } => {
+            let version = if version.is_empty() {
+                String::new()
+            } else {
+                format!(" v{version}")
+            };
+            view! {
+                <li class="good">
+                    {format!("The Greeneye Loader{version}, which loads Greeneye mods, is installed as {file}.")}
+                </li>
+            }
+            .into_any()
+        }
+        GreeneyeLoader::Missing => view! {
+            <li class="hint">
+                "The Greeneye Loader isn't installed. Only Greeneye mods need it, and uploading one installs it."
+            </li>
+        }
+        .into_any(),
+        GreeneyeLoader::Taken { file } => view! {
+            <li class="hint">
+                {format!(
+                    "The game's {file} belongs to another tool, so the Greeneye Loader can't be installed, and Greeneye mods won't load."
+                )}
+            </li>
+        }
+        .into_any(),
+        GreeneyeLoader::Unknown => view! {
+            <li class="bad">
+                "Couldn't tell whether the Greeneye Loader is installed: a DLL in the game's folder couldn't be read. The PC's server.log says why."
             </li>
         }
         .into_any(),
@@ -733,7 +797,9 @@ fn StatusBar(
         } else {
             "dbghelp"
         }];
-        if status.asi_loader == AsiLoader::Installed {
+        if status.asi_loader == AsiLoader::Installed
+            || matches!(status.greeneye_loader, GreeneyeLoader::Installed { .. })
+        {
             dlls.push("dinput8");
         }
         dlls.dedup();
@@ -752,6 +818,7 @@ fn StatusBar(
             {game}
             {eml}
             {asi_loader}
+            {greeneye_loader}
             {proton}
         </ul>
     }

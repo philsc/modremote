@@ -11,7 +11,7 @@ the PC and serves a page on your home network. From that page you can:
 - delete mods
 - back up the save games, and look through and download the backups
 
-It works with two kinds of mods:
+It works with three kinds of mods:
 
 - **EML mods**, for [EML](https://brabb3l.github.io/kfc-parser/eml/), the
   Enshrouded Mod Loader: folders with a `mod.json` in `<game>/mods/`.
@@ -19,6 +19,10 @@ It works with two kinds of mods:
   [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader):
   `.asi` files, usually in `<game>/Scripts/`, with any files of theirs. See
   [ASI mods](#asi-mods) below.
+- **Greeneye mods**, for the
+  [Greeneye Loader](https://github.com/Greeneye0/greeneye-loader-enshrouded):
+  folders with a `mod.json` and a DLL in `<game>/greeneye/`. See
+  [Greeneye mods](#greeneye-mods) below.
 
 For EML mods:
 
@@ -31,7 +35,8 @@ For EML mods:
 - **While Enshrouded is running**, changes are refused, because the game only
   reads mods when it starts.
 - **Shroudtopia mods** and **Kiln mods** are not supported. For a mod
-  with several downloads, upload the one for EML or the ASI loader.
+  with several downloads, upload the one for EML, the ASI
+  loader or the Greeneye Loader.
 
 ### Installing EML
 
@@ -131,6 +136,42 @@ An uploaded zip with no `mod.json` but an `.asi` file in it is an ASI mod.
   the helper's name, and so another mod with the same helper would replace
   it.
 
+### Greeneye mods
+
+Greeneye mods, e.g. The Worst Map Mod or HD Map and Minimap, come in zips made
+to be extracted into the game's folder, with the loader in them.
+
+- **Where its files go:** everything in the zip's `greeneye` folder keeps its
+  layout, also inside a folder named after the mod. That includes files for
+  another mod's folder: HD Map's pictures go into The Worst Map Mod's,
+  whether or not that mod is installed. A zip of just the mod's own folder
+  works too. The rest is left out, e.g. READMEs and the `kiln` folder, which
+  is for another mod loader, and the page names it. Versions for dedicated
+  servers are refused.
+- **The Greeneye Loader** is installed from the zip if it's missing, or if the
+  zip's is newer. It's a `dbgcore.dll` next to `enshrouded.exe`, and works
+  alongside the other loaders' DLLs. The save games are backed up first, and
+  an older loader goes to `<game>/mods-backup/`. It stays when the last mod is
+  deleted. Another tool's `dbgcore.dll` is left alone, and the upload is
+  refused. Under Proton, the loader has to be `dinput8.dll` instead, which is
+  also the Ultimate ASI Loader's name, so there you can have ASI mods or
+  Greeneye mods, not both.
+- **What was installed** is recorded in `<game>/.modremote-greeneye/`. A file
+  that's part of another mod is never overwritten. Mods you put there by hand
+  are listed too.
+- **Turning a mod off** sets `"enabled": false` in its `mod.json`, which the
+  loader goes by. No file moves, so other mods still find theirs.
+- **Uploading a mod you already have** asks before replacing it. The files
+  that change go to `<game>/mods-backup/greeneye-<id>-<time>/`. Settings files
+  you changed, files the mod wrote itself, and whether it's off are kept.
+- **Deleting a mod** deletes its whole folder, with its settings, and its
+  files in other mods' folders, but not other mods' files in its own. For
+  that, Mod Remote has to have installed the other mod. The page names the
+  files in the folder that it didn't put there before it deletes them.
+- **A Greeneye mod in `<game>/mods/`**, where older versions of Mod Remote put
+  it by mistake, doesn't load. The page says so, and uploading its zip again
+  moves it to the right place.
+
 ### Installing the Ultimate ASI Loader
 
 Some mods are ASI mods: `.asi` files, which the
@@ -144,8 +185,8 @@ checks it against the pinned SHA-256, backs up the save games and installs
 the `dinput8.dll` from it.
 
 - A loader you installed yourself counts, in any version.
-- If the game's folder has another tool's `dinput8.dll`, e.g. EML's or
-  Kiln's, it's left alone, and the page says that ASI mods won't load.
+- If the game's folder has another tool's `dinput8.dll`, e.g. EML's,
+  Kiln's or the Greeneye Loader, it's left alone, and the page says that ASI mods won't load.
 
 ### Backing up save games
 
@@ -340,7 +381,7 @@ systemctl --user enable --now modremote
    WINEDLLOVERRIDES="dbghelp=native,builtin" %command%
    ```
 
-   With the Ultimate ASI Loader, add `dinput8` too:
+   With the Ultimate ASI Loader or the Greeneye Loader, add `dinput8` too:
    `WINEDLLOVERRIDES="dbghelp,dinput8=native,builtin" %command%`.
 
 To update, run the `install` line for `modremote` again, then
@@ -394,9 +435,11 @@ Layout:
 - `app/server`: the axum server. The main modules:
   - `mods.rs`: listing, turning mods on and off, deleting.
   - `install.rs`: installing from zips.
-  - `asi_mods.rs`: ASI mods.
+  - `asi_mods.rs`, `greeneye_mods.rs`: ASI and Greeneye mods, and `files.rs`
+    for what they share.
   - `auth.rs`: the PIN and sessions.
   - `eml.rs`, `asi.rs`: installing EML and the Ultimate ASI Loader.
+  - `greeneye.rs`: telling which Greeneye Loader is there.
   - `saves.rs`: backing up the save games.
   - `backups.rs`: listing and downloading the backups.
   - `gamedir.rs`: finding the game through Steam.

@@ -209,7 +209,12 @@ pub(crate) fn subdirs(dir: &Path) -> Result<Vec<String>> {
 fn mod_info(dir: &Path, folder: String, enabled: bool) -> ModInfo {
     match Manifest::read(dir) {
         Ok(m) => {
-            let problem = if !modremote_core::valid_mod_id(&m.id) {
+            let problem = if crate::greeneye_mods::is_greeneye(dir) {
+                Some(
+                    "it's a mod for the Greeneye Loader, which doesn't load it from here; upload its zip again to install it in the right place"
+                        .to_owned(),
+                )
+            } else if !modremote_core::valid_mod_id(&m.id) {
                 Some(format!("mod.json has an invalid id {:?}", m.id))
             } else if m.id != folder {
                 Some(format!(

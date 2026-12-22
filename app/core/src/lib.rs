@@ -21,8 +21,8 @@ pub const WINDOWS_RESERVED: &[&str] = &[
     "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// One installed mod, enabled or not: an EML mod's folder, or an ASI mod's
-/// files.
+/// One installed mod, enabled or not: an EML or Greeneye mod's folder, or an
+/// ASI mod's files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModInfo {
     /// Which loader loads it.
@@ -31,7 +31,8 @@ pub struct ModInfo {
     /// What the API identifies the mod by. For an EML mod, its folder's
     /// name, which EML expects to equal the manifest's `id`, but folders
     /// put there by hand may differ. For an ASI mod, its `.asi` file's
-    /// name without the extension, in lower case.
+    /// name without the extension, in lower case. For a Greeneye mod, its
+    /// folder's name in lower case.
     pub folder: String,
     /// The manifest's `id`, if it could be read.
     pub id: Option<String>,
@@ -42,7 +43,8 @@ pub struct ModInfo {
     #[serde(default)]
     pub authors: Vec<String>,
     /// Whether the folder is in `mods/`, where EML loads it from, or an ASI
-    /// mod's `.asi` files aren't renamed to `.asi.disabled`.
+    /// mod's `.asi` files aren't renamed to `.asi.disabled`, or a Greeneye
+    /// mod's `mod.json` doesn't say `"enabled": false`.
     pub enabled: bool,
     /// Why the mod might not load, e.g. a missing or broken `mod.json`.
     pub problem: Option<String>,
@@ -58,6 +60,9 @@ pub enum ModKind {
     /// The Ultimate ASI Loader: `.asi` files, usually in `<game>/Scripts/`,
     /// with any files of theirs.
     Asi,
+    /// The Greeneye Loader: a folder with a `mod.json` and a DLL in
+    /// `<game>/greeneye/`, maybe with files in other folders there.
+    Greeneye,
 }
 
 /// What the page needs before anyone logs in.
@@ -95,6 +100,10 @@ pub struct Status {
     /// The Ultimate ASI Loader version the server installs, e.g. `10.1.4`.
     #[serde(default)]
     pub asi_loader_version: String,
+    /// Whether the Greeneye Loader, which Greeneye mods need, is in the
+    /// game's folder.
+    #[serde(default)]
+    pub greeneye_loader: GreeneyeLoader,
     /// Whether the game is running. It reads mods only when it starts, so
     /// the server refuses changes meanwhile.
     pub game_running: bool,
@@ -145,6 +154,27 @@ pub enum AsiLoader {
     Taken,
     /// The server couldn't tell, e.g. because `dinput8.dll` couldn't be
     /// read. Its log says why.
+    Unknown,
+}
+
+/// The Greeneye Loader in the game's folder: a proxy DLL that loads the mods
+/// in the `greeneye` folder. It comes with each mod's zip.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GreeneyeLoader {
+    #[default]
+    Missing,
+    Installed {
+        /// Empty if the file doesn't say.
+        version: String,
+        /// The name it's there by, e.g. `dbgcore.dll`.
+        file: String,
+    },
+    /// Another tool's DLL, this one, has the name the loader is installed
+    /// by. The server leaves it alone.
+    Taken { file: String },
+    /// The server couldn't tell, e.g. because a DLL couldn't be read. Its
+    /// log says why.
     Unknown,
 }
 
@@ -204,7 +234,7 @@ pub struct PinRequest {
 }
 
 /// What an upload installed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallResult {
     /// The folders of the mods installed, in the zip's order.
     pub installed: Vec<String>,
@@ -215,6 +245,17 @@ pub struct InstallResult {
     /// ASI loader an ASI mod came with, by their paths in the zip.
     #[serde(default)]
     pub left_out: Vec<String>,
+    /// The Greeneye Loader's version, if it was installed or updated from
+    /// the zip. The save games are backed up first.
+    #[serde(default)]
+    pub greeneye_loader: Option<String>,
+    /// Where the save games were backed up, as in
+    /// [`EmlInstallResult::saves_backup`].
+    #[serde(default)]
+    pub saves_backup: Option<String>,
+    /// As in [`EmlInstallResult::saves_skipped`].
+    #[serde(default)]
+    pub saves_skipped: Vec<String>,
     /// The settings files of an ASI mod that were kept, because they were
     /// changed or written on the PC, rather than replaced with the zip's or
     /// removed, by their paths in the game's folder.
@@ -230,6 +271,16 @@ pub struct InstallResult {
     /// paths in the game's folder.
     #[serde(default)]
     pub removed_plugins: Vec<String>,
+}
+
+/// What deleting a Greeneye mod deletes besides what an upload installed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraFiles {
+    /// The files in the mod's own folder that no upload is known to have put
+    /// there, by their paths in the game's folder, biggest first: settings
+    /// and logs the mod wrote, but maybe also another mod's files that were
+    /// copied there by hand.
+    pub files: Vec<String>,
 }
 
 /// The body of every failed API request.

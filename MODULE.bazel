@@ -176,6 +176,15 @@ http_file(
     urls = ["https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v10.1.4/Ultimate-ASI-Loader-NoPDB_x64.zip"],
 )
 
+# A Greeneye Loader, which the server only has to recognize: uploads install
+# the one in the mod's zip. So this needn't be the newest.
+http_file(
+    name = "greeneye_loader",
+    downloaded_file_path = "dbgcore.dll",
+    sha256 = "b929aed2d2ae9a274d632c4decc89ac8a1934f72683091b99db86f25aa1731f0",
+    urls = ["https://github.com/Greeneye0/greeneye-loader-enshrouded/releases/download/v1.2.4/dbgcore.dll"],
+)
+
 # The npm packages, for now only formatters. After editing package.json, run:
 #   bazel run -- @pnpm//:pnpm --dir $PWD install --lockfile-only
 npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
