@@ -18,7 +18,7 @@ use modremote_core::{ExtraFiles, GreeneyeLoader, InstallResult, ModInfo, ModKind
 use serde::Deserialize;
 
 use crate::files::{
-    Existing, Record, RecordedFile, Records, Undo, backup_dir, create_parent, folder_of,
+    Existing, Record, RecordedFile, Records, Undo, backup_dir, create_parent, file_name, folder_of,
     is_settings, join, path_in, sha256_hex, walk,
 };
 use crate::greeneye;
@@ -96,6 +96,17 @@ fn has_file(dir: &Path, rel: &str) -> bool {
         || Existing::new(dir)
             .resolve(rel)
             .is_ok_and(|rel| path_in(dir, &rel).is_file())
+}
+
+/// The names of the files in `dir` in lower case; none if it can't be read.
+fn names_in(dir: &Path) -> HashSet<String> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+        .collect()
 }
 
 /// The name of [`FOLDER`] in the game's folder, in the case it has there.
@@ -209,11 +220,19 @@ impl GreeneyeMod {
             return Some(format!("{dll} is missing; upload the mod again"));
         }
         // Its own folder can have thousands of files, which would be a lot
-        // to look for on every poll.
+        // to look for on every poll. In other folders, reading each folder
+        // once is much cheaper than looking for each file.
+        let mut there: HashMap<&str, HashSet<String>> = HashMap::new();
         self.recorded()
             .map(|f| f.path.as_str())
             .filter(|rel| !is_in_folder(rel, &self.id))
-            .find(|rel| !path_in(&game.root, rel).is_file())
+            .find(|rel| {
+                let folder = folder_of(rel);
+                !there
+                    .entry(folder)
+                    .or_insert_with(|| names_in(&path_in(&game.root, folder)))
+                    .contains(&file_name(rel).to_ascii_lowercase())
+            })
             .map(|rel| format!("{} is missing; upload the mod again", shown(rel)))
     }
 
@@ -656,13 +675,15 @@ struct Plan {
 /// (`others`, see [`files_of_others`]) or that may be another mod's are
 /// never changed. Files that another mod in the zip has now
 /// (`in_zip` has the paths of all its files, in lower case) are left to that
-/// mod's plan.
+/// mod's plan. `olds` has the old versions of all the zip's mods, whose
+/// records tell whether settings that moved from one to another were changed.
 fn plan(
     game: &Game,
     new: &ZipMod,
     old: Option<&GreeneyeMod>,
     others: &HashMap<String, (String, String)>,
     in_zip: &HashSet<String>,
+    olds: &[(Option<&GreeneyeMod>, Option<bool>)],
     enable: Option<bool>,
 ) -> Result<Plan, InstallError> {
     let mut plan = Plan::default();
@@ -712,11 +733,16 @@ fn plan(
         }
         let is_own = is_in_folder(rel, &new.id) || recorded.contains_key(&key);
         if is_own && is_settings(rel) && !is_manifest {
-            let changed = match recorded.get(&key) {
-                Some(hash) => sha256_hex(&dest)? != **hash,
-                None => true,
+            let now = sha256_hex(&dest)?;
+            let unchanged = match recorded.get(&key) {
+                Some(hash) => now == **hash,
+                None => olds
+                    .iter()
+                    .filter_map(|(m, _)| *m)
+                    .flat_map(GreeneyeMod::recorded)
+                    .any(|f| f.path.eq_ignore_ascii_case(rel) && f.sha256 == now),
             };
-            if changed {
+            if !unchanged {
                 plan.kept.push(rel.clone());
                 continue;
             }
@@ -905,7 +931,7 @@ pub fn install(
     let others = files_of_others(game, &ids)?;
     let mut plans = Vec::new();
     for (m, (old, enable)) in zip.mods.iter().zip(&olds) {
-        plans.push(plan(game, m, *old, &others, &in_zip, *enable)?);
+        plans.push(plan(game, m, *old, &others, &in_zip, &olds, *enable)?);
     }
     let loader = new_loader(game, zip.loader, host.windows)?;
 
@@ -939,8 +965,17 @@ pub fn install(
             let rel = rel.join("/");
             move_away(&mut undo, path, &rel)?;
         }
+        // Two mods' records can list the same file, so it may be in two
+        // plans. If one of them keeps it, it stays.
+        let mut done: HashSet<String> = plans
+            .iter()
+            .flat_map(|p| &p.kept)
+            .map(|rel| rel.to_ascii_lowercase())
+            .collect();
         for rel in plans.iter().flat_map(|p| &p.remove) {
-            move_away(&mut undo, path_in(&game.root, rel), rel)?;
+            if done.insert(rel.to_ascii_lowercase()) {
+                move_away(&mut undo, path_in(&game.root, rel), rel)?;
+            }
         }
         if let Some(l) = &loader {
             let path = game.root.join(&l.file);
@@ -987,7 +1022,11 @@ pub fn install(
         ..InstallResult::default()
     };
     for p in plans {
-        result.kept_settings.extend(p.kept);
+        for rel in p.kept {
+            if !result.kept_settings.contains(&rel) {
+                result.kept_settings.push(rel);
+            }
+        }
         result.replaced_files.extend(p.taken_over);
     }
     if let Some(b) = saves_backup {
@@ -1619,6 +1658,72 @@ mod tests {
             delete(&game, "photos").unwrap();
             assert!(exists(&game, "greeneye/markers/world.pak"));
         }
+    }
+
+    #[test]
+    fn an_update_can_drop_a_file_two_mods_had() {
+        let map = "greeneye/markers/map.json";
+        let with_map = |mut files: Vec<(String, Vec<u8>)>| {
+            files.push((map.into(), b"default".to_vec()));
+            files
+        };
+        for changed in [false, true] {
+            let (_tmp, game) = game();
+            upload(&game, &with_map(photos("1")), false).unwrap();
+            let mut m = with_map(markers());
+            m.push(("greeneye/markers/world.pak".into(), b"pictures".to_vec()));
+            upload(&game, &m, false).unwrap();
+            if changed {
+                write(&game.root, map, "mine");
+            }
+
+            let mut both = photos("2");
+            both.retain(|(rel, _)| !rel.contains("world.pak"));
+            both.extend(markers());
+            let r = upload(&game, &both, true).unwrap();
+            assert!(!exists(&game, "greeneye/markers/world.pak"));
+            assert!(backups(&game).contains(&"greeneye/markers/world.pak".to_owned()));
+            assert_eq!(exists(&game, map), changed);
+            let kept: &[&str] = if changed { &[map] } else { &[] };
+            assert_eq!(r.kept_settings, kept);
+            assert!(summary(&game).iter().all(|(_, _, p)| p.is_none()));
+        }
+    }
+
+    #[test]
+    fn settings_can_move_to_another_mod_in_the_zip() {
+        let map = "greeneye/markers/map.json";
+        for changed in [false, true] {
+            let (_tmp, game) = game();
+            let mut v1 = photos("1");
+            v1.push((map.into(), b"old".to_vec()));
+            upload(&game, &v1, false).unwrap();
+            upload(&game, &markers(), false).unwrap();
+            if changed {
+                write(&game.root, map, "mine");
+            }
+
+            let mut both = photos("2");
+            both.extend(markers());
+            both.push((map.into(), b"new".to_vec()));
+            let r = upload(&game, &both, true).unwrap();
+            assert_eq!(read(&game, map), if changed { "mine" } else { "new" });
+            let kept: &[&str] = if changed { &[map] } else { &[] };
+            assert_eq!(r.kept_settings, kept);
+        }
+    }
+
+    #[test]
+    fn notices_any_missing_file_in_another_mods_folder() {
+        let (_tmp, game) = game();
+        let mut files = photos("1");
+        files.push(("greeneye/markers/tiles/1.png".into(), b"1".to_vec()));
+        files.push(("greeneye/markers/tiles/2.png".into(), b"2".to_vec()));
+        upload(&game, &files, false).unwrap();
+        assert_eq!(summary(&game), [("photos".to_owned(), true, None)]);
+        fs::remove_file(path_in(&game.root, "greeneye/markers/tiles/2.png")).unwrap();
+        let problem = summary(&game)[0].2.clone().unwrap();
+        assert!(problem.contains("2.png is missing"), "{problem}");
     }
 
     #[test]
