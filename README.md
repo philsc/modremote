@@ -178,8 +178,9 @@ to be extracted into the game's folder, with the loader in them.
   files in other mods' folders, but not other mods' files in its own. For
   that, Mod Remote has to have installed the other mod. Before it deletes
   them, the page names the files in the folder that it didn't put there, and
-  the mod's files in other folders that were there before it or have changed
-  since, as they may be from a mod you installed by hand.
+  the mod's files, there or in other folders, that were there before it or
+  have changed since, as they may be from a mod you installed by hand.
+  Changed settings in the mod's own folder aren't named.
 - **A Greeneye mod in `<game>/mods/`**, where older versions of Mod Remote put
   it by mistake, doesn't load. The page says so, and uploading its zip again
   moves it to the right place.

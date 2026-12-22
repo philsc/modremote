@@ -280,8 +280,8 @@ pub struct ExtraFiles {
     /// The files that no upload is known to have put there, by their paths in
     /// the game's folder, biggest first: settings and logs the mod wrote in
     /// its own folder, but maybe also another mod's files that were copied
-    /// there by hand. In other folders, those that were there before the mod
-    /// or have changed since.
+    /// there by hand. Also the mod's files that were there before it or have
+    /// changed since, except for changed settings in its own folder.
     pub files: Vec<String>,
 }
 

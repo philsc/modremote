@@ -355,27 +355,31 @@ fn own_files(game: &Game, m: &GreeneyeMod) -> Result<Vec<String>> {
 }
 
 /// What deleting the mod deletes that no upload is known to have installed:
-/// files in its folder, and those of its files in other folders that were
-/// there before it or have changed since, e.g. because another mod was
-/// extracted over them.
+/// files in its folder, and those of its files that were there before it or
+/// have changed since, e.g. because another mod was extracted over them.
+/// Settings in its folder, `mod.json` among them, change in normal use, so
+/// changed ones aren't listed.
 pub fn extra_files(game: &Game, id: &str) -> Result<ExtraFiles> {
     let m = find(game, id)?;
     let others = files_of_others(game, &[id])?;
-    let installed: HashSet<String> = m
+    let changed =
+        |rel: &str, hash: &str| !sha256_hex(&path_in(&game.root, rel)).is_ok_and(|now| now == hash);
+    let installed: HashMap<String, &str> = m
         .recorded()
         .filter(|f| !f.already_there)
-        .map(|f| f.path.to_ascii_lowercase())
+        .map(|f| (f.path.to_ascii_lowercase(), f.sha256.as_str()))
         .collect();
-    let in_folder = own_files(game, &m)?
-        .into_iter()
-        .filter(|rel| !installed.contains(&rel.to_ascii_lowercase()));
+    let in_folder = own_files(game, &m)?.into_iter().filter(|rel| {
+        installed
+            .get(&rel.to_ascii_lowercase())
+            .is_none_or(|hash| !is_settings(rel) && changed(rel, hash))
+    });
     let elsewhere = m
         .recorded()
         .filter(|f| !is_in_folder(&f.path, id))
         .filter(|f| {
-            let path = path_in(&game.root, &f.path);
-            path.is_file()
-                && (f.already_there || !sha256_hex(&path).is_ok_and(|now| now == f.sha256))
+            path_in(&game.root, &f.path).is_file()
+                && (f.already_there || changed(&f.path, &f.sha256))
         })
         .map(|f| f.path.clone());
     let mut files: Vec<(u64, String)> = in_folder
@@ -770,8 +774,12 @@ fn plan(
             path: rel.clone(),
             sha256: zip_hash,
             // Or another mod with the same file was extracted over the old
-            // version's.
-            already_there: maybe_anothers || (same && !unchanged && !in_folder),
+            // version's, unless it's as another mod's upload put it there.
+            already_there: maybe_anothers
+                || (same
+                    && !unchanged
+                    && !in_folder
+                    && others.get(&key).is_none_or(|(_, hash)| *hash != now)),
         });
         // Two mods can come with the same file.
         let shared = others.get(&key);
@@ -1667,6 +1675,50 @@ mod tests {
         let r = upload(&game4, &v2, true).unwrap();
         assert_eq!(r.replaced_files, [pak]);
         assert!(extra(&game4, "photos").is_empty());
+    }
+
+    #[test]
+    fn a_file_another_upload_put_there_is_not_taken_for_one_by_hand() {
+        let pak = "greeneye/shared/x.pak";
+        let with_pak = |mut files: Vec<(String, Vec<u8>)>, body: &str| {
+            files.push((pak.into(), body.into()));
+            files
+        };
+        let (_tmp, game) = game();
+        upload(&game, &with_pak(photos("1"), "x"), false).unwrap();
+        upload(&game, &with_pak(markers(), "x"), false).unwrap();
+        delete(&game, "photos").unwrap();
+        assert!(exists(&game, pak));
+        assert!(extra_files(&game, "markers").unwrap().files.is_empty());
+        // So updates change and drop it as the mod's own.
+        let r = upload(&game, &with_pak(markers(), "new x"), true).unwrap();
+        assert!(r.replaced_files.is_empty());
+        assert_eq!(read(&game, pak), "new x");
+        upload(&game, &markers(), true).unwrap();
+        assert!(!exists(&game, pak));
+
+        // One that was there before both mods still may be another's.
+        write(&game.root, pak, "x");
+        upload(&game, &with_pak(photos("1"), "x"), false).unwrap();
+        upload(&game, &with_pak(markers(), "x"), true).unwrap();
+        delete(&game, "photos").unwrap();
+        assert_eq!(extra_files(&game, "markers").unwrap().files, [pak]);
+    }
+
+    #[test]
+    fn names_changed_files_in_its_folder_before_deleting() {
+        let pak = "greeneye/markers/world.pak";
+        let mut with_pak = markers();
+        with_pak.push((pak.into(), b"pictures".to_vec()));
+        let (_tmp, game) = game();
+        upload(&game, &with_pak, false).unwrap();
+        // These change in normal use.
+        set_enabled(&game, "markers", false).unwrap();
+        write(&game.root, "greeneye/markers/markers.json", "mine");
+        assert!(extra_files(&game, "markers").unwrap().files.is_empty());
+        // Another mod extracted over it.
+        write(&game.root, pak, "other pictures");
+        assert_eq!(extra_files(&game, "markers").unwrap().files, [pak]);
     }
 
     #[test]
