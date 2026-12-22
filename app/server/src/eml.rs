@@ -15,10 +15,11 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use modremote_core::{AsiLoader, Eml, EmlInstallResult};
+use modremote_core::{AsiLoader, Eml, EmlInstallResult, GreeneyeLoader};
 use sha2::{Digest, Sha256};
 
 use crate::asi;
+use crate::greeneye;
 use crate::mods::{self, Game};
 use crate::saves;
 
@@ -81,18 +82,14 @@ pub type Download = fn(url: &str, dest: &Path, max: u64) -> Result<()>;
 /// DLL, which would be wasteful on every status poll, so the answer is kept
 /// until the file's size or modification time changes.
 #[derive(Debug, Default)]
-pub struct FileCheck {
-    cache: Mutex<Option<(PathBuf, u64, SystemTime, bool)>>,
+pub struct FileCheck<T> {
+    cache: Mutex<Option<(PathBuf, u64, SystemTime, T)>>,
 }
 
-impl FileCheck {
+impl<T: Clone + Default> FileCheck<T> {
     /// `test`'s answer for the file at `path`, or `None` if there's
-    /// nothing there. Something other than a file fails the test.
-    pub fn check(
-        &self,
-        path: &Path,
-        test: impl FnOnce(&Path) -> Result<bool>,
-    ) -> Result<Option<bool>> {
+    /// nothing there. For something other than a file, it's the default.
+    pub fn check(&self, path: &Path, test: impl FnOnce(&Path) -> Result<T>) -> Result<Option<T>> {
         match fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
                 let modified = meta.modified().unwrap_or(UNIX_EPOCH);
@@ -102,39 +99,63 @@ impl FileCheck {
                     && *len == meta.len()
                     && *time == modified
                 {
-                    return Ok(Some(*answer));
+                    return Ok(Some(answer.clone()));
                 }
                 let answer = test(path)?;
-                *cache = Some((path.to_path_buf(), meta.len(), modified, answer));
+                *cache = Some((path.to_path_buf(), meta.len(), modified, answer.clone()));
                 Ok(Some(answer))
             }
-            Ok(_) => Ok(Some(false)),
+            Ok(_) => Ok(Some(T::default())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 }
 
-/// Tells which EML and ASI loader are in a game's folder.
+/// Whose a `dinput8.dll` is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Dinput8 {
+    /// EML's, Kiln's or another tool's.
+    #[default]
+    Other,
+    AsiLoader,
+    GreeneyeLoader,
+}
+
+impl Dinput8 {
+    fn of(path: &Path) -> Result<Dinput8> {
+        Ok(if greeneye::loader_version(path)?.is_some() {
+            Dinput8::GreeneyeLoader
+        } else if asi::is_loader(path)? {
+            Dinput8::AsiLoader
+        } else {
+            Dinput8::Other
+        })
+    }
+}
+
+/// Tells which EML, ASI loader and Greeneye Loader are in a game's folder.
 #[derive(Debug, Default)]
 pub struct Checker {
-    dbghelp: FileCheck,
-    dinput8: FileCheck,
+    dbghelp: FileCheck<bool>,
+    dinput8: FileCheck<Dinput8>,
+    /// For each of [`greeneye::NAMES`].
+    greeneye: [FileCheck<Option<String>>; greeneye::NAMES.len()],
 }
 
 impl Checker {
     /// EML as `dinput8.dll` counts unless `dbghelp.dll` is the pinned EML,
     /// since that name is for when another tool already uses `dbghelp.dll`.
-    /// The Ultimate ASI Loader by that name isn't EML. A `dinput8.dll` that
-    /// can't be read counts as EML, so that a second EML is never installed
+    /// The Ultimate ASI Loader and the Greeneye Loader by that name aren't
+    /// EML. A `dinput8.dll` that can't be read counts as EML, so that a second EML is never installed
     /// next to it.
     pub fn check(&self, game: &Game, pin: &Pin) -> Result<Eml> {
         let dbghelp = self.check_dbghelp(game, pin);
         if matches!(dbghelp, Ok(Eml::Current)) {
             return dbghelp;
         }
-        match self.asi_loader(game) {
-            Ok(AsiLoader::Taken) => Ok(Eml::Dinput8),
+        match self.dinput8(game) {
+            Ok(Some(Dinput8::Other)) => Ok(Eml::Dinput8),
             Err(_) if game.root.join(DINPUT8).is_file() => Ok(Eml::Dinput8),
             _ => dbghelp,
         }
@@ -155,16 +176,23 @@ impl Checker {
     /// Whether `dinput8.dll` is the Ultimate ASI Loader. Never
     /// [`AsiLoader::Unknown`]: what can't be told is an error.
     pub fn asi_loader(&self, game: &Game) -> Result<AsiLoader> {
-        Ok(
-            match self
-                .dinput8
-                .check(&game.root.join(DINPUT8), asi::is_loader)?
-            {
-                None => AsiLoader::Missing,
-                Some(true) => AsiLoader::Installed,
-                Some(false) => AsiLoader::Taken,
-            },
-        )
+        Ok(match self.dinput8(game)? {
+            None => AsiLoader::Missing,
+            Some(Dinput8::AsiLoader) => AsiLoader::Installed,
+            Some(Dinput8::Other | Dinput8::GreeneyeLoader) => AsiLoader::Taken,
+        })
+    }
+
+    fn dinput8(&self, game: &Game) -> Result<Option<Dinput8>> {
+        self.dinput8.check(&game.root.join(DINPUT8), Dinput8::of)
+    }
+
+    /// Which Greeneye Loader is there, for the game on Windows or under
+    /// Proton. Never [`GreeneyeLoader::Unknown`], as [`Self::asi_loader`].
+    pub fn greeneye_loader(&self, game: &Game, windows: bool) -> Result<GreeneyeLoader> {
+        greeneye::find(game, windows, |i, path| {
+            self.greeneye[i].check(path, greeneye::loader_version)
+        })
     }
 }
 

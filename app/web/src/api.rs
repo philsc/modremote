@@ -4,7 +4,7 @@ use std::future::Future;
 
 use gloo_net::http::{Request, Response};
 use modremote_core::{
-    ApiError, EmlInstallResult, InstallResult, MAX_UPLOAD_BYTES, SavesBackupResult,
+    ApiError, EmlInstallResult, ExtraFiles, InstallResult, MAX_UPLOAD_BYTES, SavesBackupResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -320,15 +320,54 @@ fn upload_note(r: &InstallResult) -> String {
             }
         ));
     }
+    if let Some(version) = &r.greeneye_loader {
+        note.push_str(&format!(
+            " Installed the Greeneye Loader v{version} from the zip."
+        ));
+        note.push_str(&saves_note(r.saves_backup.as_deref(), &r.saves_skipped));
+    }
     if !r.left_out.is_empty() {
-        const SHOWN: usize = 5;
-        let mut names = r.left_out[..r.left_out.len().min(SHOWN)].join(", ");
-        if r.left_out.len() > SHOWN {
-            names.push_str(&format!(" and {} more", r.left_out.len() - SHOWN));
-        }
-        note.push_str(&format!(" Left out of the zip: {names}."));
+        note.push_str(&format!(
+            " Left out of the zip: {}.",
+            first_few(&r.left_out)
+        ));
     }
     note
+}
+
+/// The first of `names`, and how many more there are.
+fn first_few(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut text = names[..names.len().min(SHOWN)].join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    text
+}
+
+/// Asks whether to delete the Greeneye mod `id`, called `name`, and has the
+/// server do it.
+pub async fn delete_greeneye(id: String, name: String) -> Result<Option<String>, Failure> {
+    let url = format!("/api/greeneye-mods/{}", encode(&id));
+    let extra = get_json::<ExtraFiles>(&format!("{url}/extra-files")).await?;
+    if !confirm(&delete_greeneye_question(&name, &extra.files)) {
+        return Ok(None);
+    }
+    delete(&url).await?;
+    Ok(Some(format!("Deleted {name}.")))
+}
+
+/// What the page asks before it deletes a Greeneye mod, along with the files
+/// `extra`, which no upload is known to have put there.
+fn delete_greeneye_question(name: &str, extra: &[String]) -> String {
+    let mut question = format!("Delete {name}? Its files are removed for good, with its settings.");
+    if !extra.is_empty() {
+        question.push_str(&format!(
+            " This also deletes files that didn't come from an uploaded zip or have changed since: {}. If any of them are another mod's, copied there by hand, move them away first.",
+            first_few(extra)
+        ));
+    }
+    question
 }
 
 /// Has the server download and install EML. `replace` says the user
@@ -369,17 +408,23 @@ fn installed_note(name: &str, r: EmlInstallResult) -> String {
         return format!("{name} v{} is already installed.", r.version);
     }
     let mut note = format!("Installed {name} v{}.", r.version);
-    match r.saves_backup {
-        Some(saves) => {
-            note.push_str(&format!(" The save games were backed up to {saves} first."));
-            note.push_str(&skipped_note(&r.saves_skipped));
-        }
-        None => note.push_str(" No save games were found, so none were backed up."),
-    }
+    note.push_str(&saves_note(r.saves_backup.as_deref(), &r.saves_skipped));
     if let Some(backup) = r.backup {
         note.push_str(&format!(" The old dbghelp.dll was moved to {backup}."));
     }
     note
+}
+
+/// What the page says about the saves backup made before a loader was
+/// installed.
+fn saves_note(backup: Option<&str>, skipped: &[String]) -> String {
+    match backup {
+        Some(saves) => format!(
+            " The save games were backed up to {saves} first.{}",
+            skipped_note(skipped)
+        ),
+        None => " No save games were found, so none were backed up.".into(),
+    }
 }
 
 /// What the page says about the Steam Cloud copies left out of a saves
@@ -498,8 +543,7 @@ mod tests {
             replaced: vec!["Example".into()],
             left_out: (1..=7).map(|n| format!("f{n}")).collect(),
             kept_settings: vec!["Scripts/Example.ini".into()],
-            replaced_files: Vec::new(),
-            removed_plugins: Vec::new(),
+            ..InstallResult::default()
         };
         assert_eq!(
             upload_note(&r),
@@ -532,6 +576,33 @@ mod tests {
         assert_eq!(
             upload_note(&r),
             "Installed Example. Replaced Example. Removed Scripts/Other.asi, which the upload doesn't have; the old files are in mods-backup."
+        );
+    }
+
+    #[test]
+    fn notes_the_greeneye_loader() {
+        let r = InstallResult {
+            installed: vec!["Example".into()],
+            greeneye_loader: Some("1.2.5".into()),
+            saves_backup: Some("/saves/1".into()),
+            ..InstallResult::default()
+        };
+        assert_eq!(
+            upload_note(&r),
+            "Installed Example. Installed the Greeneye Loader v1.2.5 from the zip. The save games were backed up to /saves/1 first."
+        );
+    }
+
+    #[test]
+    fn asks_before_deleting_a_greeneye_mod() {
+        assert_eq!(
+            delete_greeneye_question("Example", &[]),
+            "Delete Example? Its files are removed for good, with its settings."
+        );
+        let q = delete_greeneye_question("Example", &["greeneye/example/world.pak".into()]);
+        assert!(
+            q.contains("changed since: greeneye/example/world.pak."),
+            "{q}"
         );
     }
 

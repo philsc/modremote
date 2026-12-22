@@ -10,10 +10,13 @@ use anyhow::{Context, Result};
 use modremote_core::{InstallResult, WINDOWS_RESERVED, valid_mod_id};
 
 use crate::asi_mods;
+use crate::eml::BackUpSaves;
+use crate::greeneye_mods;
 use crate::mods::{self, Game, Manifest};
+use crate::saves;
 
-/// The most a zip may hold once extracted. The biggest Enshrouded mods are
-/// a few megabytes.
+/// The most a zip may hold once extracted. Most Enshrouded mods are
+/// a few megabytes, but one with pictures of the whole map is 400.
 pub const MAX_EXTRACTED_BYTES: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 20_000;
 
@@ -27,6 +30,9 @@ pub enum InstallError {
         /// [`InstallResult::removed_plugins`].
         removes: Vec<String>,
     },
+    /// The game was started while the save games were backed up, so nothing
+    /// was installed.
+    Running { saves_backup: Option<saves::Backup> },
     /// The zip isn't a mod that can be installed.
     Invalid(anyhow::Error),
     /// The PC couldn't do its part, e.g. write to the game's folder.
@@ -44,12 +50,21 @@ impl From<anyhow::Error> for InstallError {
     }
 }
 
+/// What installing a mod that comes with its loader needs to know and do.
+pub struct Host<'a> {
+    /// Whether the game runs on Windows, rather than under Proton.
+    pub windows: bool,
+    pub running: &'a dyn Fn() -> bool,
+    pub back_up_saves: BackUpSaves<'a>,
+}
+
 /// Installs every EML mod in the zip: each folder with a `mod.json`, at
 /// any depth. A mod that is already installed, in any folder, is refused
 /// unless `replace`, in which case its old copies are moved to
 /// `mods-backup/` and the new one takes their place, enabled unless every
 /// old copy was disabled. A zip without a `mod.json` but with an `.asi` file
-/// is an ASI mod, which [`asi_mods::install`] installs.
+/// is an ASI mod, which [`asi_mods::install`] installs. One with a Greeneye
+/// mod, which has a `mod.json` too, is [`greeneye_mods::install`]'s.
 ///
 /// The zip is extracted into [`Game::staging_dir`], which this empties
 /// first, so installs must not run at the same time.
@@ -57,6 +72,7 @@ pub fn install_zip(
     game: &Game,
     zip: impl Read + Seek,
     replace: bool,
+    host: &Host,
 ) -> Result<InstallResult, InstallError> {
     fs::create_dir_all(game.enabled_dir()).context("creating the mods folder")?;
     // Extracting into the game's folder keeps the final moves on one
@@ -78,7 +94,7 @@ pub fn install_zip(
         .prefix("upload-")
         .tempdir_in(&staging_root)
         .context("creating a folder to extract into")?;
-    let result = install_from(game, zip, replace, staging.path());
+    let result = install_from(game, zip, replace, host, staging.path());
     drop(staging);
     let _ = fs::remove_dir(&staging_root);
     result
@@ -88,9 +104,13 @@ fn install_from(
     game: &Game,
     zip: impl Read + Seek,
     replace: bool,
+    host: &Host,
     staging: &Path,
 ) -> Result<InstallResult, InstallError> {
     extract(zip, staging)?;
+    if let Some(zip) = greeneye_mods::read_zip(staging)? {
+        return greeneye_mods::install(game, zip, replace, host);
+    }
 
     let found = find_mods(staging)?;
     if found.is_empty() {
@@ -150,12 +170,8 @@ fn install_from(
     }
 
     let mut result = InstallResult {
-        installed: Vec::new(),
-        replaced: Vec::new(),
         left_out,
-        kept_settings: Vec::new(),
-        replaced_files: Vec::new(),
-        removed_plugins: Vec::new(),
+        ..InstallResult::default()
     };
     for (id, dir) in mods {
         let (old, all_disabled) = existing
@@ -211,7 +227,7 @@ fn not_a_mod(staging: &Path) -> Result<&'static str> {
         }
     }
     Ok(
-        "the zip has no mod.json or .asi file in it, so it isn't an EML or ASI mod (Shroudtopia mods aren't supported, and EML and the ASI loader are installed with the buttons at the top of the page)",
+        "the zip has no mod.json or .asi file in it, so it isn't an EML, ASI or Greeneye mod (Shroudtopia mods aren't supported, and EML and the ASI loader are installed with the buttons at the top of the page)",
     )
 }
 
@@ -423,6 +439,20 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
+
+    /// Installs on a PC with nothing that a loader's install would need.
+    fn install_zip(
+        game: &Game,
+        zip: impl Read + Seek,
+        replace: bool,
+    ) -> Result<InstallResult, InstallError> {
+        let host = Host {
+            windows: true,
+            running: &|| false,
+            back_up_saves: &|| panic!("the saves were backed up"),
+        };
+        super::install_zip(game, zip, replace, &host)
+    }
 
     fn manifest(id: &str, version: &str) -> String {
         format!(r#"{{"id":"{id}","name":"{id}","version":"{version}","capabilities":["patch"]}}"#)

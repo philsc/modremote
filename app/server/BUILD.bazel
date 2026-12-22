@@ -47,14 +47,16 @@ rust_test(
     size = "small",
     crate = ":server_lib",
     # EML's real dbghelp.dll and the Ultimate ASI Loader's zip, which tests
-    # install with curl.
+    # install with curl, and a real Greeneye Loader to recognize.
     data = [
         "@asi_loader_zip//file",
         "@eml_dbghelp//file",
+        "@greeneye_loader//file",
     ],
     env = {
         "ASI_LOADER_ZIP": "$(rootpath @asi_loader_zip//file)",
         "EML_DBGHELP": "$(rootpath @eml_dbghelp//file)",
+        "GREENEYE_LOADER": "$(rootpath @greeneye_loader//file)",
     },
     deps = all_crate_deps(normal_dev = True),
 )
