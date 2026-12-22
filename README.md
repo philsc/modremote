@@ -159,7 +159,9 @@ to be extracted into the game's folder, with the loader in them.
   Greeneye mods, not both.
 - **What was installed** is recorded in `<game>/.modremote-greeneye/`. A file
   that's part of another mod is never overwritten. Mods you put there by hand
-  are listed too.
+  are listed too, but which files are theirs isn't known: if an upload
+  replaces a file that may be one of them, the page names it, and the old one
+  goes to `<game>/mods-backup/`.
 - **Turning a mod off** sets `"enabled": false` in its `mod.json`, which the
   loader goes by. No file moves, so other mods still find theirs.
 - **Uploading a mod you already have** asks before replacing it. The files

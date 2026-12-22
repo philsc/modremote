@@ -521,6 +521,13 @@ pub fn read_zip(staging: &Path) -> Result<Option<Zip>, InstallError> {
         });
         Ok(())
     };
+    // The id of a mod whose folder isn't in a `greeneye` folder. In lower
+    // case like the names of those that are, as the loader's ids can have
+    // capitals.
+    let own_id = |manifest: &Manifest, dir: &[String]| {
+        let id = manifest.id.as_ref().or(dir.last());
+        id.map(|id| id.to_ascii_lowercase()).unwrap_or_default()
+    };
     // What the loader and the `greeneye` folder are in.
     let base: &[String] = if let Some(first) = laid_out.first() {
         let base = &first[..first.len() - 2];
@@ -546,8 +553,7 @@ pub fn read_zip(staging: &Path) -> Result<Option<Zip>, InstallError> {
             {
                 let manifest = Manifest::read(&path_in(staging, &dir.join("/")))
                     .map_err(InstallError::Invalid)?;
-                let id = manifest.id.clone().or_else(|| dir.last().cloned());
-                add(dir, id.unwrap_or_default())?;
+                add(dir, own_id(&manifest, dir))?;
             }
         }
         &[]
@@ -594,8 +600,8 @@ pub fn read_zip(staging: &Path) -> Result<Option<Zip>, InstallError> {
                 .filter(|dir| parts.starts_with(dir))
                 .min_by_key(|dir| dir.len())
                 .and_then(|dir| {
-                    let id = Manifest::read(&path_in(staging, &dir.join("/"))).ok()?.id;
-                    let id = id.or_else(|| dir.last().cloned())?;
+                    let manifest = Manifest::read(&path_in(staging, &dir.join("/"))).ok()?;
+                    let id = own_id(&manifest, dir);
                     let i = mods.iter().position(|m| m.id == id)?;
                     let inner = parts[dir.len()..].join("/");
                     Some((i, join(&join(FOLDER, &id), &inner)))
@@ -694,6 +700,12 @@ fn plan(
         .map(|f| (f.path.to_ascii_lowercase(), f.sha256.as_str()))
         .collect();
     let by_hand = old.is_some_and(|m| m.record.is_none());
+    let recorded_by_any: HashSet<String> = olds
+        .iter()
+        .filter_map(|(m, _)| *m)
+        .flat_map(GreeneyeMod::recorded)
+        .map(|f| f.path.to_ascii_lowercase())
+        .collect();
     for (src, rel) in &new.files {
         let key = rel.to_ascii_lowercase();
         let is_manifest = rel.eq_ignore_ascii_case(&manifest);
@@ -717,7 +729,12 @@ fn plan(
         let there = dest.is_file();
         let same = there && sha256_hex(&dest)? == hash;
         if let Some((other, other_hash)) = others.get(&key) {
-            // Two mods can come with the same data.
+            // Two mods can come with the same data, and with the same settings
+            // file, which then stays as it was changed.
+            if there && !same && *other_hash == hash && is_settings(rel) && !is_manifest {
+                plan.kept.push(rel.clone());
+                continue;
+            }
             if !same && (there || *other_hash != hash) {
                 return Err(invalid(format!(
                     "{rel} is part of the Greeneye mod {other}, and the zip has a different one, so nothing was installed; delete {other} first to install this mod"
@@ -754,6 +771,10 @@ fn plan(
                     "{rel} is already in the game's folder and isn't known to be part of this mod, so it's left alone and nothing was installed"
                 )));
             }
+            plan.taken_over.push(rel.clone());
+        } else if !by_hand && !recorded_by_any.contains(&key) {
+            // It's in the mod's folder, but no upload put it there, so it may
+            // be from another mod that was installed by hand.
             plan.taken_over.push(rel.clone());
         }
         plan.remove.push(rel.clone());
@@ -1241,6 +1262,21 @@ mod tests {
     }
 
     #[test]
+    fn installs_a_mod_with_capitals_in_its_id() {
+        for wrapper in ["", "HdMap/", "greeneye/HdMap/"] {
+            let (_tmp, game) = game();
+            let files = [
+                (format!("{wrapper}mod.json"), manifest("HdMap", "1").into()),
+                (format!("{wrapper}HdMap.dll"), b"MZ".to_vec()),
+            ];
+            upload(&game, &files, false).unwrap();
+            assert_eq!(summary(&game), [("hdmap".to_owned(), true, None)]);
+            upload(&game, &files, true).unwrap();
+            assert_eq!(summary(&game), [("hdmap".to_owned(), true, None)]);
+        }
+    }
+
+    #[test]
     fn other_zips_are_not_its_business() {
         let eml = r#"{"id":"bags","name":"Bags","version":"1","capabilities":["patch"]}"#;
         let file = |rel: &str, body: &str| (rel.to_owned(), body.as_bytes().to_vec());
@@ -1499,6 +1535,48 @@ mod tests {
     }
 
     #[test]
+    fn keeps_changed_settings_that_two_mods_share() {
+        let keys = "greeneye/shared/keys.ini";
+        let with_keys = |mut files: Vec<(String, Vec<u8>)>, body: &str| {
+            files.push((keys.into(), body.into()));
+            files
+        };
+        let (_tmp, game) = game();
+        upload(&game, &with_keys(photos("1"), "default"), false).unwrap();
+        write(&game.root, keys, "mine");
+        // Another mod with the same file, and updates of both.
+        for (files, replace) in [(markers(), false), (markers(), true), (photos("2"), true)] {
+            let r = upload(&game, &with_keys(files, "default"), replace).unwrap();
+            assert_eq!(r.kept_settings, [keys]);
+            assert_eq!(read(&game, keys), "mine");
+        }
+        // Different defaults are still refused.
+        let e = refusal(upload(&game, &with_keys(photos("3"), "new"), true));
+        assert!(e.contains("part of the Greeneye mod markers"), "{e}");
+        assert_eq!(read(&game, keys), "mine");
+    }
+
+    #[test]
+    fn names_replaced_files_that_no_upload_put_there() {
+        let pak = "greeneye/markers/world.pak";
+        let mut with_pak = markers();
+        with_pak.push((pak.into(), b"other pictures".to_vec()));
+        for installed in [false, true] {
+            let (_tmp, game) = game();
+            if installed {
+                upload(&game, &markers(), false).unwrap();
+            }
+            for (rel, body) in photos("1") {
+                write(&game.root, &rel, body);
+            }
+            let r = upload(&game, &with_pak, installed).unwrap();
+            assert_eq!(r.replaced_files, [pak]);
+            assert_eq!(read(&game, pak), "other pictures");
+            assert_eq!(backups(&game), [pak]);
+        }
+    }
+
+    #[test]
     fn updates_a_mod_installed_by_hand() {
         let (_tmp, game) = game();
         for (rel, body) in photos("1") {
@@ -1645,7 +1723,8 @@ mod tests {
             let mut both = photos("2");
             both[5].1 = pictures.into();
             both.extend(markers());
-            upload(&game, &both, true).unwrap();
+            let r = upload(&game, &both, true).unwrap();
+            assert!(r.replaced_files.is_empty());
             assert_eq!(read(&game, "greeneye/markers/world.pak"), pictures);
             assert_eq!(
                 summary(&game),
