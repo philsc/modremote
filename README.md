@@ -163,13 +163,17 @@ to be extracted into the game's folder, with the loader in them.
   repaired, the page names it, and the changed one goes to
   `<game>/mods-backup/`. Changed settings files stay. Mods you put there by
   hand are listed too, but which files are theirs isn't known: if an upload
-  replaces a file that may be one of them, the page names it, and the old one
-  goes to `<game>/mods-backup/`.
+  replaces a file that may be one of them, because no upload put it there or
+  it has changed since, the page names it, and the old one goes to
+  `<game>/mods-backup/`.
 - **Turning a mod off** sets `"enabled": false` in its `mod.json`, which the
   loader goes by. No file moves, so other mods still find theirs.
 - **Uploading a mod you already have** asks before replacing it. The files
   that change go to `<game>/mods-backup/greeneye-<id>-<time>/`. Settings files
-  you changed, files the mod wrote itself, and whether it's off are kept.
+  you changed, files the mod wrote itself, and whether it's off are kept. A
+  file that the new version no longer has goes there too, but stays in place
+  if it was there before the mod or has changed since, as it may be from a mod
+  you installed by hand.
 - **Deleting a mod** deletes its whole folder, with its settings, and its
   files in other mods' folders, but not other mods' files in its own. For
   that, Mod Remote has to have installed the other mod. Before it deletes
